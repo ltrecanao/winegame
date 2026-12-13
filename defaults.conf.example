@@ -1,0 +1,11 @@
+# Ejemplo de configuración global de winegame.
+# Copialo a ~/.local/share/winegame/defaults.conf (o corré ./instalar.sh).
+
+# Wine que se usa cuando un juego no fija uno propio.
+# Vacío = autodetectar (PATH, Wine del sistema y ~/.local/share/winegame/wine).
+WINE_DEFAULT=
+
+# Directorio opcional con librerías de 32 bits para Wine (FreeType i386, etc.).
+# Se añade a LD_LIBRARY_PATH al crear prefixes y al instalar.
+# Ejemplo (ajustá a tu sistema): /usr/lib/i386-linux-gnu
+I386_LIBS=
