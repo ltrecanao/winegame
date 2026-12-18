@@ -19,13 +19,14 @@ Instalador y lanzador de juegos de Windows con Wine, pensado para usarse desde l
 1. [Requisitos](#requisitos)
 2. [Inicio rápido](#inicio-rápido)
 3. [Comandos](#comandos)
-4. [Cómo funciona `install`](#cómo-funciona-install)
-5. [Archivos de configuración](#archivos-de-configuración)
-6. [Gestión de Wine](#gestión-de-wine)
-7. [Variables de entorno](#variables-de-entorno)
-8. [Solución de problemas](#solución-de-problemas)
-9. [Ejemplo: instalar un juego desde una ISO](#ejemplo-instalar-un-juego-desde-una-iso)
-10. [Limitaciones](#limitaciones)
+4. [Interfaz de terminal (TUI)](#interfaz-de-terminal-tui)
+5. [Cómo funciona `install`](#cómo-funciona-install)
+6. [Archivos de configuración](#archivos-de-configuración)
+7. [Gestión de Wine](#gestión-de-wine)
+8. [Variables de entorno](#variables-de-entorno)
+9. [Solución de problemas](#solución-de-problemas)
+10. [Ejemplo: instalar un juego desde una ISO](#ejemplo-instalar-un-juego-desde-una-iso)
+11. [Limitaciones](#limitaciones)
 
 ---
 
@@ -34,6 +35,7 @@ Instalador y lanzador de juegos de Windows con Wine, pensado para usarse desde l
 - Linux con `bash` (probado con bash 5.2).
 - `curl`, `tar`, `find`, `sha256sum`/`sha512sum` (de `coreutils`), `timeout`
   (también de `coreutils`) y `df`.
+- Para la TUI (`winegame tui`): `python3` (solo biblioteca estándar, `curses`).
 
 **No hace falta tener Wine instalado de antemano.** `winegame wine fetch`
 descarga y extrae su propio Wine (GE-Proton) usando solo `curl` y `tar`. Ese
@@ -63,9 +65,9 @@ cd /ruta/al/repo/winegame
 winegame help
 ```
 
-`instalar.sh` no copia el script: crea un enlace simbólico, así que cualquier
-edición en el script del repo se aplica al instante. La documentación que abre
-`winegame docs` es este mismo `README.md`.
+`instalar.sh` no copia los scripts: crea enlaces simbólicos (`winegame` y
+`winegame-tui`), así que cualquier edición en el repo se aplica al instante. La
+documentación que abre `winegame docs` es este mismo `README.md`.
 
 ---
 
@@ -75,8 +77,15 @@ edición en el script del repo se aplica al instante. La documentación que abre
 # Ver la ayuda
 winegame help
 
+# Abrir la interfaz de terminal (TUI): sin argumentos o con 'tui'
+winegame
+winegame tui
+
 # Instalar un juego desde su Setup.exe
 winegame install "Mi Juego" /ruta/al/Setup.exe
+
+# Instalar un DLC en un juego ya instalado
+winegame dlc mi-juego /ruta/al/setup_dlc.exe
 
 # Jugar
 winegame run mi-juego
@@ -120,12 +129,32 @@ Durante la instalación aplica automáticamente:
   (evita el clásico error `unarc.dll`/`ISDone.dll` de los repacks al 80–99 %).
 - `WINEDLLOVERRIDES=mscoree,mshtml=` (evita los avisos de Wine Mono/Gecko).
 - `WINEDEBUG=-all` salvo que se exporte `WINEGAME_VERBOSE=1`.
+- Copia al prefix las DLL de runtime que incluya el build de Wine (DXVK y
+  `libvkd3d-*` de GE-Proton) para que Direct3D funcione al ejecutar el juego.
 
 También avisa si el `setup.exe` está en una ruta con caracteres no ASCII, una
 causa habitual de fallos de `unarc.dll`.
 
 Si la creación del prefix tarda más de 4 minutos, la aborta y sugiere cambiar
 de Wine (bug de prefix colgado en `Wow64Install` en builds antiguos).
+
+### `dlc <juego> <setup_dlc.exe> [más setups...] [--setup-args "..."]`
+
+Instala uno o más DLCs dentro del prefix de un juego ya registrado, sin crear
+un prefix nuevo ni registrar otro juego. Sirve para DLCs de GOG y de otras
+tiendas que se instalan sobre el juego base:
+
+```bash
+winegame dlc grim-dawn ~/Descargas/DLC/setup_grim_dawn_-_crucible.exe
+winegame dlc grim-dawn DLC/setup_dlc1.exe DLC/setup_dlc2.exe
+winegame dlc grim-dawn DLC/setup_dlc.exe --setup-args "/VERYSILENT /NORESTART"
+```
+
+- Usa el prefix, el Wine y la configuración del juego elegido.
+- Ejecuta cada instalador desde la carpeta donde está el `.exe` (así encuentra
+  los `.bin` que lo acompañan).
+- Aplica las mismas variables anti-`unarc` y el chequeo de librerías i386 que
+  `install`.
 
 ### `add <nombre> <juego.exe>`
 
@@ -140,7 +169,9 @@ Registra un juego ya instalado, sin instalar nada.
 
 Lanza el ejecutable registrado dentro de su prefix, con su `workdir`, su
 `ENV` y sus `ARGS`. Todo lo que vaya después del nombre se pasa al `.exe`
-(el `--` opcional sirve para separar).
+(el `--` opcional sirve para separar). Silencia `WINEDEBUG` y los logs de DXVK
+salvo que exportes `WINEGAME_VERBOSE=1` (o definas esas variables en el `ENV`
+del juego). Desde la TUI, al cerrar el juego se vuelve automáticamente al panel.
 
 ### `list`
 
@@ -164,12 +195,14 @@ winegame set mi-juego args "-windowed -novsync"
 
 `args` se separa por espacios (no admite comillas anidadas).
 
-### `env <nombre> [CLAVE=VALOR ...]`
+### `env <nombre> [--unset CLAVE ...] [CLAVE=VALOR ...]`
 
-Sin argumentos muestra las variables del juego. Con argumentos las añade:
+Sin argumentos muestra las variables del juego. Con `CLAVE=VALOR` las añade (si
+la clave ya existía, la reemplaza) y con `--unset CLAVE` las quita:
 
 ```bash
 winegame env mi-juego WINEDLLOVERRIDES=mscoree,mshtml= DXVK_HUD=1
+winegame env mi-juego --unset DXVK_HUD
 ```
 
 ### `edit <nombre>`
@@ -195,6 +228,20 @@ winegame cmd mi-juego /c "echo hola"
 
 Ver [Gestión de Wine](#gestión-de-wine).
 
+### `deps [--install]`
+
+Comprueba las librerías de 32 bits que necesita el Wine configurado (loader
+`ld-linux.so.2`, X11, ALSA, PulseAudio, PipeWire, Wayland, Vulkan/GL, etc.).
+Si falta alguna, muestra el comando `apt` exacto para tu distribución.
+
+```bash
+winegame deps
+winegame deps --install   # pide sudo y ejecuta dpkg --add-architecture + apt
+```
+
+`winegame install` y `winegame run` hacen esta comprobación automáticamente y
+avisan (o se detienen) si falta soporte de 32 bits.
+
 ### `paths`
 
 Muestra las rutas de configuración, juegos y prefixes.
@@ -202,6 +249,107 @@ Muestra las rutas de configuración, juegos y prefixes.
 ### `docs`
 
 Muestra esta misma documentación con `$PAGER`.
+
+### `tui`
+
+Abre la interfaz de terminal (`winegame-tui`). También se puede lanzar
+directamente con `winegame-tui` si está en el `PATH`.
+
+---
+
+## Interfaz de terminal (TUI)
+
+Ejecutar `winegame` sin argumentos (en una terminal interactiva) abre la TUI;
+también se puede invocar explícitamente con `winegame tui`. Es un panel
+interactivo (hecho con `curses` y Python 3, sin dependencias externas) para
+manejar juegos y Wines sin escribir comandos.
+
+Requiere una terminal interactiva y `python3` (la biblioteca `curses` viene con
+Python en Debian/Ubuntu). Si el terminal es demasiado chico (menos de 50×12),
+la TUI lo avisa y solo permite salir con `q`.
+
+### Panel principal
+
+Muestra a la izquierda la lista de juegos y a la derecha los detalles del
+seleccionado (nombre, id, prefix, ejecutable, workdir, Wine, argumentos,
+variables de entorno y fecha de instalación). Los juegos cuyo `.exe` o prefix
+faltan se marcan con `!` o en rojo.
+
+| Tecla | Acción |
+|---|---|
+| `↑` / `↓` (o `j` / `k`) | Moverse por la lista |
+| `Inicio` / `Fin` (o `g` / `G`) | Primero / último |
+| `Enter` o `r` | Lanzar el juego seleccionado |
+| `i` | Instalar un juego nuevo desde un `setup.exe` |
+| `a` | Registrar un juego ya instalado (`add`) |
+| `l` | Instalar un DLC en el juego seleccionado (`dlc`) |
+| `d` | Ver detalles del juego seleccionado |
+| `e` | Editar variables de entorno del juego |
+| `s` | Ajustes del juego (exe, workdir, wine, args, editar `.conf`) |
+| `w` | Gestor de Wine (usar, descargar, listar versiones, eliminar) |
+| `x` | Quitar el juego de la lista (con opción de borrar el prefix) |
+| `p` | Ver las rutas de configuración, juegos y prefixes |
+| `m` | Ver la documentación completa (`README.md`) |
+| `?` o `h` | Ayuda de teclas |
+| `q` | Salir |
+
+Al lanzar un juego, instalar, cargar un DLC o descargar un Wine, la TUI se
+suspende y devuelve el terminal a su modo normal para que el programa interactúe
+con vos. Al cerrar el juego vuelve automáticamente a la TUI; en instalaciones,
+DLCs, ediciones y descargas pedirá presionar `Enter` para volver.
+
+### Instalar y registrar
+
+- **Instalar (`i`)**: formulario con nombre, ruta del `setup.exe`, prefix
+  opcional, arquitectura (`win64`/`win32`) y argumentos extra del instalador.
+  Valida los datos y luego ejecuta `winegame install` en primer plano.
+- **Registrar (`a`)**: formulario con nombre, ruta del `juego.exe`, prefix
+  opcional y Wine específico opcional; equivale a `winegame add`.
+- **Instalar DLC (`l`)**: para el juego seleccionado pide la ruta del
+  `setup` del DLC y argumentos opcionales; lo instala dentro del prefix del
+  juego (equivale a `winegame dlc`). Se puede repetir para cada DLC.
+
+En los formularios, con el campo de ruta activo (por ejemplo `Ruta del
+setup.exe`), presioná `F2` o `Ctrl-O` para abrir el **explorador de archivos**:
+
+| Tecla | Acción |
+|---|---|
+| `↑` / `↓` (o `j` / `k`) | Moverse por carpetas y archivos |
+| `Enter` | Entrar en una carpeta o elegir el archivo seleccionado |
+| `Retroceso` / `←` | Subir al directorio padre |
+| `a` | Alternar entre mostrar solo `.exe` (por defecto) y todos los archivos |
+| `h` | Mostrar/ocultar archivos y carpetas ocultos |
+| `/` (o `Ctrl-L`) | Escribir una ruta de directorio o archivo directamente |
+| `~` | Ir al directorio personal |
+| `q` / `Esc` | Cancelar el explorador |
+
+El explorador arranca en la carpeta personal del usuario (`~`); si el campo ya
+tiene una ruta, arranca en la carpeta de esa ruta. Al elegir un archivo, su
+ruta se completa en el campo del formulario; después se puede editar a mano si
+hace falta y confirmar con `Enter`.
+
+### Variables de entorno (`e`)
+
+Lista las variables del juego. `a` agrega una `CLAVE=VALOR` (reemplazando la
+clave si ya existía) y `d`/`Supr` quita la seleccionada. Usa internamente
+`winegame env` y `winegame env --unset`.
+
+### Ajustes (`s`)
+
+Permite cambiar `exe`, `workdir`, `wine` o `args` con validaciones básicas de
+rutas, o abrir el `.conf` en `$EDITOR` (por defecto `nano`).
+
+### Gestor de Wine (`w`)
+
+Lista los Wines detectados (el del `PATH` y los descargados en
+`~/.local/share/winegame/wine/`), marcando el actual con `*`.
+
+| Tecla | Acción |
+|---|---|
+| `Enter` o `u` | Usar el Wine seleccionado por defecto |
+| `f` | Menú para descargar GE-Proton o Kron4ek (última o versión específica) y listar versiones disponibles |
+| `x` | Borrar un Wine descargado por `winegame wine fetch` |
+| `q` / `Esc` | Volver al panel principal |
 
 ---
 
@@ -327,7 +475,8 @@ Wine por defecto.
 | `WINEGAME_HOME` | Cambia la carpeta de configuración (por defecto `~/.local/share/winegame`). |
 | `WINEGAME_PREFIX_ROOT` | Dónde crear los prefixes nuevos (por defecto `~/Games`). |
 | `WINEGAME_WINE` | Fuerza el binario de Wine (pisa `defaults.conf`). |
-| `WINEGAME_VERBOSE=1` | No silencia `WINEDEBUG` durante la instalación. |
+| `WINEGAME_VERBOSE=1` | No silencia `WINEDEBUG` ni los logs de DXVK al instalar o ejecutar. |
+| `WINEGAME_DXVK=0` | No copia ni activa el DXVK incluido en el build de Wine (fuerza `wined3d`). |
 
 ---
 
@@ -357,6 +506,82 @@ winegame wine fetch ge --use
 # o
 winegame wine use /ruta/a/un/wine/nuevo/bin/wine
 ```
+
+### `/lib/ld-linux.so.2: could not open` o instaladores que fallan con `System Error. Code: 2`
+
+Falta el soporte de 32 bits del sistema. GE-Proton y otros Wines completos
+incluyen librerías `lib/wine/i386-unix/*.so` que necesitan `/lib/ld-linux.so.2`
+y librerías de 32 bits (X11, ALSA, etc.). Si faltan, los instaladores de 32
+bits (por ejemplo Inno Setup/GOG) no pueden crear ventanas y terminan con
+`System Error. Code: 2. Archivo no encontrado`. En Debian/Ubuntu de 64 bits:
+
+```bash
+sudo dpkg --add-architecture i386
+sudo apt update
+sudo apt install libc6:i386 libfreetype6:i386 libx11-6:i386 libxext6:i386 \
+  libxrandr2:i386 libxcomposite1:i386 libxfixes3:i386 libxi6:i386 \
+  libxcursor1:i386 libxrender1:i386 libxinerama1:i386 libxkbcommon0:i386 \
+  libxkbregistry0:i386 libgl1:i386 libasound2t64:i386 libpulse0:i386 \
+  libpipewire-0.3-0t64:i386 libwayland-client0:i386 libwayland-egl1:i386 \
+  libudev1:i386 libusb-1.0-0:i386 libstdc++6:i386 libdrm2:i386 \
+  libdrm-amdgpu1:i386 libpcsclite1:i386 libgnutls30t64:i386
+```
+
+`winegame` ahora detecta estas librerías faltantes antes de instalar/ejecutar y
+muestra el comando exacto con los paquetes que falten en tu sistema. También
+podés comprobarlas o instalarlas directamente con:
+
+```bash
+winegame deps
+winegame deps --install
+```
+
+Después volvé a intentar la instalación (si falló a mitad de camino, winegame
+borra el prefix recién creado para que puedas reintentar).
+
+### `Library libvkd3d-shader-1.dll ... not found` / `wined3d.dll ... not found`
+
+Algunos builds de GE-Proton traen `libvkd3d-*.dll` en `lib/vkd3d/` en lugar de
+`lib/wine/`, y `wineboot` no las copia al prefix. Sin ellas `wined3d` no carga
+y Direct3D falla (la ventana del juego no abre o se queja de `dxgi.dll`,
+`d3d9.dll`, etc.).
+
+`winegame` ya las copia automáticamente al prefix antes de instalar, ejecutar o
+cargar DLCs (`ensure_prefix_runtime_dlls`), incluso en prefixes creados antes.
+Solo hace falta volver a lanzar el juego con `winegame run` para repararlo.
+
+### El juego se ve raro (colores extraños, franjas, imagen recortada o sin color)
+
+Es el renderizado de `wined3d` (OpenGL) con algunos juegos/drivers gráficos.
+GE-Proton incluye DXVK (DLL de Direct3D sobre Vulkan) en `lib/wine/dxvk/`;
+`winegame` las copia automáticamente al prefix y activa los overrides nativos
+al ejecutar (`ensure_prefix_dxvk`). En un prefix ya creado alcanza con volver a
+lanzar el juego con `winegame run`.
+
+Si el build de Wine no trae DXVK (por ejemplo, el Wine del sistema), usá uno
+que sí lo incluya (`winegame wine fetch ge --use`) o instalá DXVK vos mismo.
+Para desactivar DXVK y forzar `wined3d`:
+
+```bash
+WINEGAME_DXVK=0 winegame run <juego>
+# o por juego:
+winegame env <juego> WINEDLLOVERRIDES=d3d8,d3d9,d3d10core,d3d11,dxgi=builtin
+```
+
+DXVK necesita un driver Vulkan funcional (en Debian/Ubuntu suele ser
+`mesa-vulkan-drivers`).
+
+### `gnutls_process_attach failed to load libgnutls`
+
+Falta GnuTLS de 32 bits (Wine lo carga con `dlopen`). Instalalo con:
+
+```bash
+sudo apt install libgnutls30t64:i386
+# o, si tu distro usa el nombre anterior:
+sudo apt install libgnutls30:i386
+```
+
+No impide jugar sin conexión, pero elimina los avisos de Schannel/TLS.
 
 ### Los diálogos de Windows salen sin texto
 
@@ -423,8 +648,9 @@ el `.conf` en `~/.local/share/winegame/games/mi-juego.conf`.
 ## Limitaciones
 
 - No descarga juegos ni gestiona licencias: solo instala lo que le pases.
-- No configura DXVK, vkd3d ni MangoHud. Si los necesitás, agregalos como
-  variables (`env`) o usá un runner que ya los incluya.
+- No configura MangoHud. Usa automáticamente el DXVK y las DLL de runtime de
+  `vkd3d` incluidos en el build de Wine (GE-Proton) copiándolos al prefix; no
+  descarga DXVK por separado. Se puede desactivar con `WINEGAME_DXVK=0`.
 - No crea accesos directos de escritorio ni entradas de menú.
 - No gestiona múltiples versiones de un mismo juego con perfiles separados
   (podés duplicar el `.conf` a mano).

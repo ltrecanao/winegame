@@ -13,6 +13,10 @@ mkdir -p "$BIN_DIR" "$CONF_DIR"
 # Enlace (no copia): editar el script del repo afecta al comando al instante.
 ln -sfn "$DIR/winegame" "$BIN_DIR/winegame"
 echo "Enlace creado: $BIN_DIR/winegame -> $DIR/winegame"
+if [[ -f $DIR/winegame-tui ]]; then
+    ln -sfn "$DIR/winegame-tui" "$BIN_DIR/winegame-tui"
+    echo "Enlace creado: $BIN_DIR/winegame-tui -> $DIR/winegame-tui"
+fi
 
 if [[ -f $DEFAULTS ]]; then
     echo "Ya existe $DEFAULTS, no lo toco."
@@ -41,4 +45,5 @@ fi
 echo
 echo "Listo. Probá:"
 echo "  winegame help"
+echo "  winegame deps                  # revisar librerías de 32 bits"
 echo "  winegame wine fetch ge --use   # si no tenés un Wine moderno"

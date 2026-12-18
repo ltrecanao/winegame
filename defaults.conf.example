@@ -6,6 +6,9 @@
 WINE_DEFAULT=
 
 # Directorio opcional con librerías de 32 bits para Wine (FreeType i386, etc.).
-# Se añade a LD_LIBRARY_PATH al crear prefixes y al instalar.
+# Se añade a LD_LIBRARY_PATH al crear prefixes, instalar, cargar DLCs y ejecutar.
 # Ejemplo (ajustá a tu sistema): /usr/lib/i386-linux-gnu
 I386_LIBS=
+
+# Nota: DXVK y las DLL de runtime de vkd3d incluidos en el build de Wine se
+# copian automáticamente al prefix. Para desactivar DXVK: WINEGAME_DXVK=0.

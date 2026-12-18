@@ -45,6 +45,7 @@ slugify() {
 
 WINE_DEFAULT=""
 I386_LIBS=""
+DXVK_ACTIVE=0
 [[ -f $DEFAULTS ]] && . "$DEFAULTS"
 
 wine_candidates() {
@@ -82,13 +83,297 @@ wineserver_for() {
     fi
 }
 
+wine_root_for() {
+    local dir
+    dir=$(dirname -- "$1")
+    [[ -d $dir/../lib/wine/i386-unix ]] || return 1
+    (cd -- "$dir/.." && pwd)
+}
+
+fallback_i386_pkg() {
+    case "$1" in
+        ld-linux.so.2|libc.so.6) echo "libc6:i386" ;;
+        libm.so.6)               echo "libc6:i386" ;;
+        libfreetype.so.6)        echo "libfreetype6:i386" ;;
+        libX11.so.6)             echo "libx11-6:i386" ;;
+        libXext.so.6)            echo "libxext6:i386" ;;
+        libXrandr.so.2)          echo "libxrandr2:i386" ;;
+        libXcomposite.so.1)      echo "libxcomposite1:i386" ;;
+        libXfixes.so.3)          echo "libxfixes3:i386" ;;
+        libXi.so.6)              echo "libxi6:i386" ;;
+        libXcursor.so.1)         echo "libxcursor1:i386" ;;
+        libXrender.so.1)         echo "libxrender1:i386" ;;
+        libXinerama.so.1)        echo "libxinerama1:i386" ;;
+        libxkbcommon.so.0)       echo "libxkbcommon0:i386" ;;
+        libxkbregistry.so.0)     echo "libxkbregistry0:i386" ;;
+        libGL.so.1)              echo "libgl1:i386" ;;
+        libasound.so.2)          echo "libasound2t64:i386" ;;
+        libpulse.so.0)           echo "libpulse0:i386" ;;
+        libpipewire-0.3.so.0)    echo "libpipewire-0.3-0t64:i386" ;;
+        libwayland-client.so.0)  echo "libwayland-client0:i386" ;;
+        libwayland-egl.so.1)     echo "libwayland-egl1:i386" ;;
+        libudev.so.1)            echo "libudev1:i386" ;;
+        libusb-1.0.so.0)         echo "libusb-1.0-0:i386" ;;
+        libstdc++.so.6)          echo "libstdc++6:i386" ;;
+        libdrm.so.2)             echo "libdrm2:i386" ;;
+        libdrm_amdgpu.so.1)      echo "libdrm-amdgpu1:i386" ;;
+        libpcsclite.so.1)        echo "libpcsclite1:i386" ;;
+        libgnutls.so.30)         echo "libgnutls30t64:i386" ;;
+        *)                       echo "" ;;
+    esac
+}
+
+i386_pkg_for_lib() {
+    local soname=$1 path pkg
+    path=$(PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null \
+        | awk -v l="$soname" '$1 == l && /x86-64/ { sub(/^.*=> /, ""); print; exit }') || true
+    if [[ -n $path ]] && command -v dpkg >/dev/null 2>&1; then
+        if [[ $path == /lib/* ]]; then
+            path="/usr$path"
+        fi
+        pkg=$(dpkg -S "$path" 2>/dev/null | awk -F: '/:amd64: / { print $1; exit }') || true
+        [[ -n ${pkg:-} ]] && pkg="${pkg}:i386"
+    fi
+    if [[ -z ${pkg:-} ]]; then
+        pkg=$(fallback_i386_pkg "$soname")
+    fi
+    printf '%s\n' "${pkg:-}"
+}
+
+i386_recommended_sonames() {
+    cat <<'EOF'
+libc.so.6
+libfreetype.so.6
+libX11.so.6
+libXext.so.6
+libXrandr.so.2
+libXcomposite.so.1
+libXfixes.so.3
+libXi.so.6
+libXcursor.so.1
+libXrender.so.1
+libXinerama.so.1
+libxkbcommon.so.0
+libxkbregistry.so.0
+libGL.so.1
+libasound.so.2
+libpulse.so.0
+libpipewire-0.3.so.0
+libwayland-client.so.0
+libwayland-egl.so.1
+libudev.so.1
+libusb-1.0.so.0
+libstdc++.so.6
+libdrm.so.2
+libdrm_amdgpu.so.1
+libpcsclite.so.1
+libgnutls.so.30
+EOF
+}
+
+recommended_i386_pkgs() {
+    local soname pkg
+    local -a out=()
+    while IFS= read -r soname; do
+        [[ -z $soname ]] && continue
+        pkg=$(i386_pkg_for_lib "$soname")
+        [[ -n $pkg ]] || continue
+        [[ " ${out[*]-} " == *" $pkg "* ]] || out+=("$pkg")
+    done < <(i386_recommended_sonames)
+    ((${#out[@]} > 0)) && printf '%s\n' "${out[@]}"
+    return 0
+}
+
+i386_lib_available() {
+    local soname=$1
+    PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null \
+        | awk -v l="$soname" '$1 == l && $2 == "(libc6)" { found=1 } END { exit !found }'
+}
+
+missing_i386_libs() {
+    # Imprime sonames de librerías de 32 bits que este Wine necesita y faltan.
+    local wine_bin=$1 root f lib
+    root=$(wine_root_for "$wine_bin") || return 0
+    [[ -f $root/lib/wine/i386-unix/wine ]] || return 0
+    if [[ ! -e /lib/ld-linux.so.2 ]]; then
+        printf '%s\n' "ld-linux.so.2"
+    fi
+    # libgnutls se carga con dlopen (no aparece en ldd) para Schannel/TLS.
+    if ! i386_lib_available "libgnutls.so.30"; then
+        printf '%s\n' "libgnutls.so.30"
+    fi
+    for f in "$root"/lib/wine/i386-unix/wine "$root"/lib/wine/i386-unix/*.so; do
+        [[ -e $f ]] || continue
+        while IFS= read -r lib; do
+            [[ -z $lib ]] && continue
+            # libs internas de Wine o incluidas en su propio árbol
+            [[ -e $root/lib/wine/i386-unix/$lib ]] && continue
+            [[ -e $root/lib/i386-linux-gnu/$lib ]] && continue
+            printf '%s\n' "$lib"
+        done < <(ldd "$f" 2>/dev/null | awk '/=> not found/ { print $1 }' || true)
+    done | awk 'NF && !seen[$0]++'
+}
+
+ensure_prefix_runtime_dlls() {
+    # Algunos builds (GE-Proton) traen libvkd3d-*.dll en lib/vkd3d (fuera de
+    # lib/wine), y wineboot no las copia al prefix. wined3d las necesita para
+    # cargar Direct3D; las copiamos al prefix si faltan.
+    local wine=$1 prefix=$2 root src win f name
+    root=$(wine_root_for "$wine") || return 0
+    src="$root/lib/vkd3d"
+    [[ -d $src ]] || return 0
+    win="$prefix/drive_c/windows"
+    [[ -d $win/system32 ]] || return 0
+
+    if [[ -d $win/syswow64 ]]; then
+        # Prefix de 64 bits: system32 = 64 bits, syswow64 = 32 bits.
+        for f in "$src"/x86_64-windows/*.dll; do
+            [[ -e $f ]] || continue
+            name=${f##*/}
+            if [[ ! -e $win/system32/$name ]]; then
+                cp -f -- "$f" "$win/system32/$name" 2>/dev/null || true
+            fi
+        done
+        for f in "$src"/i386-windows/*.dll; do
+            [[ -e $f ]] || continue
+            name=${f##*/}
+            if [[ ! -e $win/syswow64/$name ]]; then
+                cp -f -- "$f" "$win/syswow64/$name" 2>/dev/null || true
+            fi
+        done
+    else
+        # Prefix de 32 bits: system32 contiene las DLL de 32 bits.
+        for f in "$src"/i386-windows/*.dll; do
+            [[ -e $f ]] || continue
+            name=${f##*/}
+            if [[ ! -e $win/system32/$name ]]; then
+                cp -f -- "$f" "$win/system32/$name" 2>/dev/null || true
+            fi
+        done
+    fi
+}
+
+install_dxvk_dir() {
+    # $1 = directorio de DXVK del build de Wine ; $2 = system32/syswow64
+    local src=$1 dst=$2 name f
+    [[ -d $src && -d $dst ]] || return 1
+    for name in d3d8.dll d3d9.dll d3d10core.dll d3d11.dll dxgi.dll; do
+        f="$src/$name"
+        [[ -f $f ]] || return 1
+        if ! cmp -s -- "$f" "$dst/$name" 2>/dev/null; then
+            cp -f -- "$f" "$dst/$name" 2>/dev/null || return 1
+        fi
+    done
+    return 0
+}
+
+ensure_prefix_dxvk() {
+    # GE-Proton trae DXVK en lib/wine/dxvk. wined3d (OpenGL) puede renderizar
+    # mal algunos juegos (colores extraños, franjas, recortes); DXVK usa
+    # Vulkan y suele andar bien. Copiamos sus DLL al prefix y activamos los
+    # overrides nativos en base_env().
+    local wine=$1 prefix=$2 root src win
+    DXVK_ACTIVE=0
+    [[ ${WINEGAME_DXVK:-1} != 0 ]] || return 0
+    root=$(wine_root_for "$wine") || return 0
+    src="$root/lib/wine/dxvk"
+    [[ -d $src ]] || return 0
+    win="$prefix/drive_c/windows"
+    [[ -d $win/system32 ]] || return 0
+
+    if [[ -d $win/syswow64 ]]; then
+        if install_dxvk_dir "$src/x86_64-windows" "$win/system32" && \
+           install_dxvk_dir "$src/i386-windows" "$win/syswow64"; then
+            DXVK_ACTIVE=1
+        fi
+    else
+        if install_dxvk_dir "$src/i386-windows" "$win/system32"; then
+            DXVK_ACTIVE=1
+        fi
+    fi
+    return 0
+}
+
+check_i386_runtime() {
+    # $1 = ruta a wine, $2 = "install" (estricto con GUI) o "run"
+    local wine=$1 mode=${2:-run}
+    local -a missing_libs=() missing_pkgs=() critical=()
+    local lib pkg
+    while IFS= read -r lib; do
+        [[ -z $lib ]] && continue
+        missing_libs+=("$lib")
+        pkg=$(i386_pkg_for_lib "$lib")
+        if [[ -n $pkg ]]; then
+            missing_pkgs+=("$pkg")
+        fi
+        case "$lib" in
+            ld-linux.so.2|libc.so.6)
+                critical+=("$lib") ;;
+            libX11.so.6|libXext.so.6)
+                [[ $mode == install ]] && critical+=("$lib") ;;
+        esac
+    done < <(missing_i386_libs "$wine")
+    ((${#missing_libs[@]} == 0)) && return 0
+
+    # Set completo recomendado (incluye libs que winex11 carga con dlopen).
+    if command -v dpkg >/dev/null 2>&1; then
+        while IFS= read -r p; do
+            [[ -n $p ]] && missing_pkgs+=("$p")
+        done < <(recommended_i386_pkgs)
+    fi
+    local -a uniq_pkgs=()
+    local p
+    for p in "${missing_pkgs[@]}"; do
+        [[ " ${uniq_pkgs[*]-} " == *" $p "* ]] || uniq_pkgs+=("$p")
+    done
+    local pkgs_str=""
+    ((${#uniq_pkgs[@]} > 0)) && pkgs_str="${uniq_pkgs[*]}"
+    local hint=""
+    if [[ -n $pkgs_str ]]; then
+        hint="
+       Instalalas con:
+         sudo dpkg --add-architecture i386
+         sudo apt update
+         sudo apt install $pkgs_str"
+    fi
+
+    if ((${#critical[@]} > 0)); then
+        die "Faltan librerías de 32 bits necesarias: ${missing_libs[*]}.$hint"
+    else
+        warn "Faltan librerías de 32 bits: ${missing_libs[*]}.$hint"
+    fi
+}
+
 base_env() {
     # Variables comunes a cualquier ejecución de Wine del juego/prefix.
     BASE_ENV=()
     BASE_ENV+=("WINEPREFIX=$PREFIX")
+    if ((DXVK_ACTIVE)); then
+        BASE_ENV+=("WINEDLLOVERRIDES=d3d8,d3d9,d3d10core,d3d11,dxgi=native")
+    fi
+    if [[ ${WINEGAME_VERBOSE:-0} != 1 ]]; then
+        [[ -n ${WINEDEBUG+x} ]] || BASE_ENV+=("WINEDEBUG=-all")
+        [[ -n ${DXVK_LOG_LEVEL+x} ]] || BASE_ENV+=("DXVK_LOG_LEVEL=none")
+    fi
     if [[ -n ${I386_LIBS:-} && -d ${I386_LIBS} ]]; then
         BASE_ENV+=("LD_LIBRARY_PATH=$I386_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
     fi
+}
+
+installer_env() {
+    # $1 = prefix ; $2 = laa (0/1). Deja el entorno en INSTALLER_ENV.
+    local prefix=$1 laa=${2:-0}
+    INSTALLER_ENV=()
+    INSTALLER_ENV+=(
+        "WINEPREFIX=$prefix"
+        "WINE_LARGE_ADDRESS_AWARE=$laa"
+        "PROTON_FORCE_LARGE_ADDRESS_AWARE=$laa"
+        "WINEDLLOVERRIDES=mscoree,mshtml="
+    )
+    if [[ -n ${I386_LIBS:-} && -d ${I386_LIBS} ]]; then
+        INSTALLER_ENV+=("LD_LIBRARY_PATH=$I386_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
+    fi
+    [[ ${WINEGAME_VERBOSE:-0} == 1 ]] || INSTALLER_ENV+=("WINEDEBUG=-all")
 }
 
 # ------------------------------- juegos -------------------------------------
@@ -158,6 +443,7 @@ cmd_install() {
     slug=$(slugify "$name")
     [[ -n $prefix ]] || prefix="$PREFIX_ROOT/$slug"
     wine=$(resolve_wine)
+    check_i386_runtime "$wine" install
 
     if [[ -f "$(game_file "$slug")" ]]; then
         ((reuse)) || die "Ya existe '$slug'. Usá --reuse o eliminá con: winegame remove $slug"
@@ -177,9 +463,13 @@ cmd_install() {
 
     info "Wine: $wine"
     info "Prefix: $prefix ($arch)"
-    [[ -t 1 ]] && df -h "$(dirname "$prefix")" | tail -n1
-
+    local prefix_existed=0
+    [[ -d $prefix ]] && prefix_existed=1
     mkdir -p "$prefix"
+    if [[ -t 1 ]]; then
+        df -h "$(dirname "$prefix")" | tail -n1 || true
+    fi
+
     info "Creando/actualizando el prefix (la primera vez puede tardar)..."
     local ws
     ws=$(wineserver_for "$wine")
@@ -189,10 +479,19 @@ cmd_install() {
     fi
     if ! timeout 240 env "${benv[@]}" "$wine" wineboot --init; then
         [[ -n $ws ]] && WINEPREFIX="$prefix" "$ws" -k 2>/dev/null || true
+        if ((prefix_existed == 0)); then
+            rm -rf -- "$prefix"
+        fi
         die "La creación del prefix falló o se colgó.
+       Si el error menciona '/lib/ld-linux.so.2' o faltan librerías i386:
+         sudo dpkg --add-architecture i386 && sudo apt update
+         sudo apt install libc6:i386 libfreetype6:i386 libx11-6:i386 libxext6:i386
        Si se quedó en 'Wow64Install', ese Wine es demasiado viejo para tu sistema.
        Probá con otro: winegame wine use /ruta/a/bin/wine"
     fi
+
+    ensure_prefix_runtime_dlls "$wine" "$prefix"
+    ensure_prefix_dxvk "$wine" "$prefix"
 
     # Marca para detectar después los .exe que creó el instalador.
     local marker="$CONF_ROOT/.marker.$$"
@@ -201,16 +500,8 @@ cmd_install() {
 
     info "Lanzando el instalador. Completá las ventanas de Windows..."
     local -a ienv
-    ienv=(
-        "WINEPREFIX=$prefix"
-        "WINE_LARGE_ADDRESS_AWARE=$laa"
-        "PROTON_FORCE_LARGE_ADDRESS_AWARE=$laa"
-        "WINEDLLOVERRIDES=mscoree,mshtml="
-    )
-    if [[ -n ${I386_LIBS:-} && -d ${I386_LIBS} ]]; then
-        ienv+=("LD_LIBRARY_PATH=$I386_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
-    fi
-    [[ ${WINEGAME_VERBOSE:-0} == 1 ]] || ienv+=("WINEDEBUG=-all")
+    installer_env "$prefix" "$laa"
+    ienv=("${INSTALLER_ENV[@]}")
 
     local -a sargs=()
     if [[ -n $setup_args ]]; then
@@ -269,6 +560,74 @@ cmd_install() {
     ok "Listo. Lanzalo con: winegame run $slug"
 }
 
+cmd_dlc() {
+    local name="" setup_args=""
+    local -a setups=()
+    while (($#)); do
+        case $1 in
+            --setup-args) setup_args=${2:?}; shift 2 ;;
+            --)
+                shift
+                while (($#)); do setups+=("$1"); shift; done ;;
+            -h|--help)
+                cat <<'EOF'
+Uso: winegame dlc <juego> <setup_dlc.exe> [más setups...] [--setup-args "..."]
+
+Instala uno o más DLCs dentro del prefix del juego indicado, sin crear un
+prefix nuevo ni registrar otro juego. Útil para DLCs de GOG (setup_*.exe).
+EOF
+                return 0 ;;
+            -*) die "Opción desconocida: $1" ;;
+            *)
+                if [[ -z $name ]]; then name=$1
+                else setups+=("$1")
+                fi
+                shift ;;
+        esac
+    done
+    [[ -n $name && ${#setups[@]} -gt 0 ]] || \
+        die "Uso: winegame dlc <juego> <setup_dlc.exe> [más setups...] [--setup-args \"...\"]"
+    load_game "$name"
+    [[ -d $PREFIX ]] || die "No existe el prefix del juego: $PREFIX"
+    local s
+    for s in "${setups[@]}"; do
+        [[ -f $s ]] || die "No existe el archivo: $s"
+    done
+    local wine
+    wine=$(resolve_wine)
+    check_i386_runtime "$wine" install
+    ensure_prefix_runtime_dlls "$wine" "$PREFIX"
+
+    info "Juego: $NAME ($SLUG)"
+    info "Prefix: $PREFIX"
+    info "Wine: $wine"
+
+    local -a sargs=()
+    if [[ -n $setup_args ]]; then
+        read -ra sargs <<< "$setup_args"
+    fi
+    installer_env "$PREFIX" 0
+
+    local setup setup_dir rc
+    for setup in "${setups[@]}"; do
+        if [[ $setup == *[![:ascii:]]* ]]; then
+            warn "El archivo del DLC tiene caracteres no ASCII en la ruta."
+            warn "Algunos instaladores (unarc.dll/ISDone.dll) fallan por eso; movelo a una ruta simple."
+        fi
+        setup_dir=$(dirname -- "$setup")
+        info "Lanzando DLC: $(basename -- "$setup")"
+        info "Completá las ventanas de Windows..."
+        rc=0
+        (
+            cd -- "$setup_dir" || exit 1
+            env "${INSTALLER_ENV[@]}" "$wine" "$setup" "${sargs[@]}"
+        ) || rc=$?
+        ((rc == 0)) || die "El instalador del DLC terminó con código $rc: $setup"
+    done
+    echo
+    ok "DLC instalado. Lanzalo con: winegame run $SLUG"
+}
+
 cmd_add() {
     local name="" exe="" prefix="" wine=""
     while (($#)); do
@@ -308,6 +667,9 @@ cmd_run() {
     require_exe
     local wine
     wine=$(resolve_wine)
+    check_i386_runtime "$wine" run
+    ensure_prefix_runtime_dlls "$wine" "$PREFIX"
+    ensure_prefix_dxvk "$wine" "$PREFIX"
     base_env
     cd -- "$WORKDIR" 2>/dev/null || true
     exec env "${BASE_ENV[@]}" "${ENV[@]}" "$wine" "$EXE" "${ARGS[@]}" "$@"
@@ -362,17 +724,47 @@ cmd_set() {
 }
 
 cmd_env() {
-    [[ $# -ge 1 ]] || die "Uso: winegame env <juego> [CLAVE=VALOR ...]"
+    [[ $# -ge 1 ]] || die "Uso: winegame env <juego> [--unset CLAVE ...] [CLAVE=VALOR ...]"
     local name=$1
     shift
     load_game "$name"
-    if (($#)); then
-        ENV+=("$@")
-        write_game
-    else
+    if (($# == 0)); then
         local e
         for e in "${ENV[@]:-}"; do printf '%s\n' "$e"; done
+        return 0
     fi
+
+    local -a unset_keys=() add_vals=() new_env=()
+    local a e k skip
+    while (($#)); do
+        case $1 in
+            --unset|-u)
+                shift
+                [[ $# -ge 1 ]] || die "Falta la clave para --unset"
+                unset_keys+=("$1"); shift ;;
+            *)
+                [[ $1 == *=* ]] || die "Variable inválida (falta =): $1"
+                add_vals+=("$1"); shift ;;
+        esac
+    done
+    for e in "${ENV[@]:-}"; do
+        [[ -n $e ]] || continue
+        k=${e%%=*}
+        skip=0
+        for a in "${unset_keys[@]:-}"; do
+            [[ -n $a && $k == "$a" ]] && { skip=1; break; }
+        done
+        if ((!skip)); then
+            for a in "${add_vals[@]:-}"; do
+                [[ -n $a && $k == "${a%%=*}" ]] && { skip=1; break; }
+            done
+        fi
+        ((skip)) || new_env+=("$e")
+    done
+    ENV=()
+    ((${#new_env[@]})) && ENV+=("${new_env[@]}")
+    ((${#add_vals[@]})) && ENV+=("${add_vals[@]}")
+    write_game
 }
 
 cmd_edit() {
@@ -408,6 +800,8 @@ cmd_tool() {
     load_game "$name"
     local wine
     wine=$(resolve_wine)
+    check_i386_runtime "$wine" run
+    ensure_prefix_runtime_dlls "$wine" "$PREFIX"
     shift 2
     base_env
     env "${BASE_ENV[@]}" "$wine" "$tool" "$@"
@@ -459,7 +853,7 @@ check_free_space() {
 
 fetch_ge() {
     local want=${1:-latest} use=${2:-0}
-    local tag file sha url tmp bin
+    local tag file sha url tmp bin cand
     need curl
     need tar
     need sha512sum
@@ -468,10 +862,18 @@ fetch_ge() {
     [[ -d "$WINE_STORE/$tag" ]] && die "GE-Proton $tag ya está instalado en $WINE_STORE/$tag (borralo con: winegame wine rm $tag)"
     check_free_space
 
-    file="$tag.tar.gz"
-    sha="$tag.sha512sum"
-    url="https://github.com/GloriousEggroll/proton-ge-custom/releases/download/$tag"
     tmp=$(new_tmpdir)
+    url="https://github.com/GloriousEggroll/proton-ge-custom/releases/download/$tag"
+    # Los releases nuevos publican <tag>-x86_64.tar.gz; los viejos, <tag>.tar.gz.
+    file=""
+    for cand in "$tag-x86_64.tar.gz" "$tag.tar.gz"; do
+        if curl -fsSIL --max-time 30 -o /dev/null "$url/$cand"; then
+            file=$cand
+            break
+        fi
+    done
+    [[ -n $file ]] || { rm -rf "$tmp"; die "No encontré el paquete de GE-Proton $tag"; }
+    sha="${file%.tar.gz}.sha512sum"
 
     info "Descargando GE-Proton $tag..."
     if ! curl -fL --progress-bar -o "$tmp/$file" "$url/$file"; then
@@ -485,9 +887,14 @@ fetch_ge() {
     fi
 
     tar -xf "$tmp/$file" -C "$tmp" || { rm -rf "$tmp"; die "No pude extraer el .tar.gz"; }
-    [[ -d "$tmp/$tag/files" ]] || { rm -rf "$tmp"; die "Estructura inesperada dentro del paquete"; }
+    local extracted="${file%.tar.gz}"
+    if [[ ! -d "$tmp/$extracted/files" ]]; then
+        extracted=$(find "$tmp" -type d -path '*/files/bin' -printf '%h\n' 2>/dev/null | head -n1)
+        extracted=${extracted%/files}
+    fi
+    [[ -n $extracted && -d "$tmp/$extracted/files" ]] || { rm -rf "$tmp"; die "Estructura inesperada dentro del paquete"; }
 
-    bin=$(install_wine_build "$tmp/$tag/files" "$tag")
+    bin=$(install_wine_build "$tmp/$extracted/files" "$tag")
     rm -rf "$tmp"
     "$bin" --version 2>/dev/null || warn "El binario se instaló pero 'wine --version' falló"
 
@@ -633,11 +1040,115 @@ cmd_docs() {
     fi
 }
 
+cmd_tui() {
+    local bin=""
+    if [[ -x $SCRIPT_DIR/winegame-tui ]]; then
+        bin="$SCRIPT_DIR/winegame-tui"
+    elif command -v winegame-tui >/dev/null 2>&1; then
+        bin=$(command -v winegame-tui)
+    fi
+    [[ -n $bin ]] || die "No encuentro winegame-tui junto a este script ni en PATH"
+    need python3
+    WINEGAME_BIN="$SCRIPT_BIN" exec "$bin" "$@"
+}
+
+apt_install_i386() {
+    local -a pkgs=("$@")
+    ((${#pkgs[@]} > 0)) || return 0
+    command -v apt-get >/dev/null 2>&1 || die "Este comando solo soporta apt (Debian/Ubuntu)"
+    local -a root_cmd=()
+    if ((EUID == 0)); then
+        root_cmd=()
+    elif command -v sudo >/dev/null 2>&1; then
+        root_cmd=(sudo)
+    else
+        die "Necesitás root o sudo para instalar paquetes"
+    fi
+    if ! dpkg --print-foreign-architectures 2>/dev/null | grep -qx i386; then
+        info "Habilitando la arquitectura i386..."
+        "${root_cmd[@]}" dpkg --add-architecture i386
+    fi
+    info "Actualizando los índices de apt..."
+    "${root_cmd[@]}" apt-get update
+    info "Instalando dependencias de 32 bits..."
+    "${root_cmd[@]}" apt-get install -y "${pkgs[@]}"
+}
+
+cmd_deps() {
+    local do_install=0
+    case ${1:-} in
+        "") ;;
+        --install|-i) do_install=1 ;;
+        -h|--help)
+            cat <<'EOF'
+Uso: winegame deps [--install]
+
+Comprueba las librerías de 32 bits que necesita el Wine configurado
+(loader, X11, ALSA, Wayland, etc.). Con --install las instala con apt.
+EOF
+            return 0 ;;
+        *) die "Uso: winegame deps [--install]" ;;
+    esac
+
+    local wine root
+    wine=$(resolve_wine)
+    info "Wine: $wine"
+    root=$(wine_root_for "$wine") || {
+        ok "Este Wine no usa un árbol i386 separado; no hace falta nada extra."
+        return 0
+    }
+    if [[ ! -f $root/lib/wine/i386-unix/wine ]]; then
+        ok "Este Wine no necesita librerías i386 separadas."
+        return 0
+    fi
+
+    local -a missing=() missing_pkgs=()
+    local lib pkg
+    while IFS= read -r lib; do
+        [[ -n $lib ]] && missing+=("$lib")
+    done < <(missing_i386_libs "$wine")
+
+    if ((${#missing[@]} == 0)); then
+        ok "Todas las librerías de 32 bits necesarias están instaladas."
+        return 0
+    fi
+
+    for lib in "${missing[@]}"; do
+        pkg=$(i386_pkg_for_lib "$lib")
+        [[ -n $pkg ]] && missing_pkgs+=("$pkg")
+    done
+    warn "Faltan librerías de 32 bits: ${missing[*]}"
+    ((${#missing_pkgs[@]} > 0)) && printf 'Paquetes que las proveen: %s\n' "${missing_pkgs[*]}"
+
+    local -a all_pkgs=()
+    while IFS= read -r pkg; do
+        [[ -n $pkg ]] && all_pkgs+=("$pkg")
+    done < <(recommended_i386_pkgs)
+
+    if ((do_install)); then
+        apt_install_i386 "${all_pkgs[@]}"
+        mapfile -t missing < <(missing_i386_libs "$wine")
+        if ((${#missing[@]} == 0)); then
+            ok "Dependencias de 32 bits instaladas correctamente."
+        else
+            warn "Todavía faltan: ${missing[*]}"
+            warn "Revisá el resultado de apt o instalá esos paquetes a mano."
+        fi
+    else
+        printf '\nInstalá el set completo con:\n  winegame deps --install\n\n'
+        printf 'O manualmente:\n'
+        printf '  sudo dpkg --add-architecture i386\n'
+        printf '  sudo apt update\n'
+        printf '  sudo apt install %s\n' "${all_pkgs[*]}"
+    fi
+}
+
 cmd_help() {
     cat <<EOF
 winegame $VERSION - instalador/lanzador de juegos de Windows con Wine
 
-Uso: winegame <comando> [argumentos]
+Uso: winegame [comando] [argumentos]
+     (sin comando abre la interfaz de terminal: winegame tui)
 
 Comandos:
   install <nombre> <setup.exe> [--prefix DIR] [--arch win32|win64]
@@ -648,6 +1159,10 @@ Comandos:
       opciones al instalador (ej: "/VERYSILENT /SUPPRESSMSGBOXES").
   add <nombre> <juego.exe> [--prefix DIR] [--wine BIN]
       Registra un juego ya instalado (sin instalar nada).
+  dlc <juego> <setup_dlc.exe> [más setups...] [--setup-args "..."]
+      Instala uno o más DLCs dentro del prefix de un juego ya registrado,
+      sin crear otro prefix ni registrar un juego nuevo. Ideal para los
+      setup_*.exe de DLCs de GOG.
   run <nombre> [--] [args...]
       Lanza el juego. Los args van al .exe.
   list
@@ -656,8 +1171,8 @@ Comandos:
       Muestra la configuración del juego.
   set <nombre> <exe|workdir|wine|args> <valor>
       Cambia un dato del juego.
-  env <nombre> [CLAVE=VALOR ...]
-      Añade variables de entorno (sin argumentos, las muestra).
+  env <nombre> [--unset CLAVE ...] [CLAVE=VALOR ...]
+      Añade/quita variables de entorno (sin argumentos, las muestra).
   edit <nombre>
       Abre el .conf del juego en \$EDITOR.
   remove <nombre> [--purge]
@@ -671,16 +1186,22 @@ Comandos:
       Kron4ek en ~/.local/share/winegame/wine. --list muestra versiones.
   wine remove <nombre>
       Borra un Wine descargado por este programa.
+  deps [--install]
+      Comprueba las librerías de 32 bits que necesita Wine (loader, X11,
+      ALSA, Wayland...). Con --install las instala con apt (pide sudo).
   paths
       Dónde guarda todo.
   docs
       Muestra esta documentación (\$PAGER).
+  tui
+      Abre la interfaz de terminal (winegame-tui).
 
 Ajustes por entorno:
   WINEGAME_HOME          carpeta de config (def: ~/.local/share/winegame)
   WINEGAME_PREFIX_ROOT   dónde crear los prefixes (def: ~/Games)
   WINEGAME_WINE          wine a usar, pisa al configurado
-  WINEGAME_VERBOSE=1     no silenciar WINEDEBUG al instalar
+  WINEGAME_VERBOSE=1     no silenciar WINEDEBUG/DXVK al instalar o ejecutar
+  WINEGAME_DXVK=0        no copiar/usar el DXVK incluido en el build de Wine
 
 Ejemplo típico con un repack dentro de un ISO:
   sudo mount -o loop,ro juego.iso /mnt/iso
@@ -691,11 +1212,20 @@ EOF
 
 # -------------------------------- main --------------------------------------
 
-cmd=${1:-help}
-[[ $# -gt 0 ]] && shift
+if [[ $# -eq 0 ]]; then
+    if [[ -t 0 && -t 1 ]]; then
+        cmd=tui
+    else
+        cmd=help
+    fi
+else
+    cmd=$1
+    shift
+fi
 
 case $cmd in
     install) cmd_install "$@" ;;
+    dlc)     cmd_dlc "$@" ;;
     add)     cmd_add "$@" ;;
     run|play) cmd_run "$@" ;;
     list|ls) cmd_list ;;
@@ -707,8 +1237,10 @@ case $cmd in
     winecfg|regedit) cmd_tool "$cmd" "$@" ;;
     cmd)     cmd_tool cmd "$@" ;;
     wine)    cmd_wine "$@" ;;
+    deps|doctor) cmd_deps "$@" ;;
     paths|where) cmd_paths ;;
     docs|doc|manual) cmd_docs ;;
+    tui)     cmd_tui "$@" ;;
     help|-h|--help) cmd_help ;;
     version|--version) echo "winegame $VERSION" ;;
     *) die "Comando desconocido: $cmd (probá: winegame help)" ;;
