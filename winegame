@@ -5,8 +5,6 @@
 #
 set -euo pipefail
 
-VERSION="1.1"
-
 CONF_ROOT="${WINEGAME_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/winegame}"
 GAMES_DIR="$CONF_ROOT/games"
 DEFAULTS="$CONF_ROOT/defaults.conf"
@@ -20,7 +18,7 @@ if [[ ! -f $DOC_FILE ]]; then
     DOC_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/doc/winegame/README.md"
 fi
 
-if [[ -t 1 ]]; then
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
     C_RED=$'\e[31m'; C_GRN=$'\e[32m'; C_YEL=$'\e[33m'
     C_CYN=$'\e[36m'; C_BLD=$'\e[1m'; C_RST=$'\e[0m'
 else
@@ -33,12 +31,76 @@ warn() { printf '%sAviso:%s %s\n' "$C_YEL" "$C_RST" "$*" >&2; }
 ok()   { printf '%sOK:%s %s\n' "$C_GRN" "$C_RST" "$*"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "Falta el comando '$1'; instalalo con el gestor de paquetes de tu distribución"; }
 
+# Pide confirmación solo si hay terminal interactiva. Sin TTY devuelve error
+# claro en lugar de terminar en silencio por un read con EOF.
+confirm() {
+    local prompt=$1 a=""
+    [[ -t 0 ]] || die "Se necesita confirmación y la entrada no es interactiva; usá --yes"
+    read -rp "$prompt [s/N] " a || a=""
+    [[ $a == [sS]* ]]
+}
+
+# Ruta absoluta aunque el archivo todavía no exista (readlink -m de GNU).
+abs_path() {
+    local p=$1
+    [[ -n $p ]] || return 0
+    if readlink -m / >/dev/null 2>&1; then
+        readlink -m -- "$p"
+    elif [[ -d $p ]]; then
+        (cd -- "$p" && pwd -P)
+    else
+        printf '%s\n' "$p"
+    fi
+}
+
 slugify() {
     local s
     s=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' \
         | sed 's/[^a-z0-9._-]\+/-/g; s/^-//; s/-$//')
     [[ -n $s ]] || die "El nombre '$1' no produce un identificador válido"
+    # Evitar ids que sean rutas ocultas o relativas especiales.
+    [[ $s != . && $s != .. ]] || die "El nombre '$1' no produce un identificador válido"
     printf '%s\n' "$s"
+}
+
+# Divide una cadena en argumentos respetando comillas simples/dobles y \.
+# Deja el resultado en SPLIT_ARGS. No ejecuta nada (a diferencia de eval).
+split_args() {
+    local s=$1
+    local i=0 n=${#s} c tok="" q="" in_tok=0
+    local -a out=()
+    while ((i < n)); do
+        c=${s:i:1}
+        if [[ -n $q ]]; then
+            if [[ $c == "$q" ]]; then
+                q=""
+            elif [[ $c == '\' && $q == '"' && $((i + 1)) -lt $n ]]; then
+                i=$((i + 1))
+                tok+=${s:i:1}
+            else
+                tok+=$c
+            fi
+        else
+            case $c in
+                "'" | '"')
+                    q=$c; in_tok=1 ;;
+                '\')
+                    i=$((i + 1))
+                    if ((i < n)); then tok+=${s:i:1}; fi
+                    in_tok=1 ;;
+                ' ' | $'\t' | $'\n')
+                    if ((in_tok)); then
+                        out+=("$tok"); tok=""; in_tok=0
+                    fi ;;
+                *)
+                    tok+=$c; in_tok=1 ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+    [[ -z $q ]] || die "Hay comillas sin cerrar en: $s"
+    ((in_tok)) && out+=("$tok")
+    SPLIT_ARGS=("${out[@]}")
 }
 
 # --------------------------- configuración global ----------------------------
@@ -51,25 +113,39 @@ DXVK_ACTIVE=0
 wine_candidates() {
     {
         command -v wine 2>/dev/null || true
+        [[ -n ${WINE_DEFAULT:-} && -x ${WINE_DEFAULT:-} ]] && printf '%s\n' "$WINE_DEFAULT"
         compgen -G "$CONF_ROOT/wine/*/bin/wine" || true
         true
     } | awk 'NF && !visto[$0]++'
 }
 
-resolve_wine() {
+# Devuelve el Wine que se usaría, o nada si no hay ninguno. No aborta.
+resolve_wine_optional() {
     local w="${GAME_WINE:-}"
     [[ -n $w ]] || w="${WINEGAME_WINE:-}"
     [[ -n $w ]] || w="${WINE_DEFAULT:-}"
     if [[ -n $w ]]; then
-        [[ -x $w ]] || die "El Wine configurado no es ejecutable: $w"
-        printf '%s\n' "$w"
+        [[ -x $w ]] && printf '%s\n' "$w"
         return 0
     fi
     w=$(command -v wine 2>/dev/null || true)
     if [[ -z $w ]]; then
         w=$(wine_candidates | tail -n 1)
     fi
-    [[ -n $w ]] || die "No encuentro Wine. Configurá uno con: winegame wine use /ruta/a/bin/wine"
+    [[ -n $w ]] && printf '%s\n' "$w"
+    return 0
+}
+
+resolve_wine() {
+    local w="${GAME_WINE:-}" configured=""
+    [[ -n $w ]] || w="${WINEGAME_WINE:-}"
+    [[ -n $w ]] || w="${WINE_DEFAULT:-}"
+    configured=$w
+    if [[ -n $configured && ! -x $configured ]]; then
+        die "El Wine configurado no es ejecutable: $configured"
+    fi
+    w=$(resolve_wine_optional)
+    [[ -n $w ]] || die "No encuentro Wine. Configurá uno con: winegame wine use /ruta/a/bin/wine (o descargá uno con: winegame wine fetch ge --use)"
     printf '%s\n' "$w"
 }
 
@@ -360,6 +436,40 @@ base_env() {
     fi
 }
 
+run_env() {
+    # Combina BASE_ENV con el ENV del juego. Si DXVK está activo y el juego
+    # define su propio WINEDLLOVERRIDES, se fusionan los overrides en lugar
+    # de dejar que el del juego pise los de DXVK.
+    RUN_ENV=()
+    local e k v dxvk_over="d3d8,d3d9,d3d10core,d3d11,dxgi=native"
+    local found=0
+    if ((DXVK_ACTIVE)); then
+        for e in "${ENV[@]:-}"; do
+            [[ -n $e ]] || continue
+            k=${e%%=*}
+            if [[ $k == WINEDLLOVERRIDES ]]; then
+                found=1
+                v=${e#*=}
+                if [[ $v == *dxgi=native* ]]; then
+                    RUN_ENV+=("$e")
+                elif [[ -n $v ]]; then
+                    RUN_ENV+=("WINEDLLOVERRIDES=$v;$dxvk_over")
+                else
+                    RUN_ENV+=("WINEDLLOVERRIDES=$dxvk_over")
+                fi
+            else
+                RUN_ENV+=("$e")
+            fi
+        done
+        ((found)) || BASE_ENV+=("WINEDLLOVERRIDES=$dxvk_over")
+    else
+        for e in "${ENV[@]:-}"; do
+            [[ -n $e ]] && RUN_ENV+=("$e")
+        done
+    fi
+    RUN_ENV=("${BASE_ENV[@]}" "${RUN_ENV[@]}")
+}
+
 installer_env() {
     # $1 = prefix ; $2 = laa (0/1). Deja el entorno en INSTALLER_ENV.
     local prefix=$1 laa=${2:-0}
@@ -380,24 +490,51 @@ installer_env() {
 
 game_file() { printf '%s/%s.conf\n' "$GAMES_DIR" "$(slugify "$1")"; }
 
+available_games_hint() {
+    local f slug list=""
+    for f in "$GAMES_DIR"/*.conf; do
+        [[ -e $f ]] || continue
+        slug=""
+        while IFS= read -r line; do
+            case $line in SLUG=*) slug=${line#SLUG=}; slug=${slug#\'}; slug=${slug%\'}; break ;; esac
+        done < "$f"
+        [[ -n $slug ]] || slug=${f##*/}
+        [[ -n $slug ]] || continue
+        slug=${slug%.conf}
+        list+="${list:+, }$slug"
+    done
+    if [[ -n $list ]]; then
+        printf ' Juegos registrados: %s' "$list"
+    else
+        printf ' Todavía no hay juegos registrados (probá: winegame install ...)'
+    fi
+}
+
 load_game() {
     local f
     f=$(game_file "${1:?falta el nombre del juego}")
-    [[ -f $f ]] || die "No existe el juego '$1'. Mirá: winegame list"
+    [[ -f $f ]] || die "No existe el juego '$1'.$(available_games_hint)"
     NAME=""; SLUG=""; PREFIX=""; EXE=""; WORKDIR=""
     GAME_WINE=""; ARGS=(); ENV=(); INSTALLED_AT=""
     . "$f"
+    # Compatibilidad con configs antiguas o editadas a mano.
+    SLUG=${SLUG:-$(basename -- "$f" .conf)}
+    NAME=${NAME:-$SLUG}
+    [[ -n $PREFIX ]] || PREFIX="$PREFIX_ROOT/$SLUG"
+    [[ -n $EXE && -n $WORKDIR ]] || WORKDIR=$(dirname -- "$EXE" 2>/dev/null || true)
 }
 
 require_exe() {
     [[ -n $EXE ]] || die "El juego no tiene ejecutable configurado. Usá: winegame set $SLUG exe <ruta>"
-    [[ -f $EXE ]] || die "El ejecutable ya no existe: $EXE"
+    [[ -f $EXE ]] || die "El ejecutable ya no existe: $EXE
+       Corregilo con: winegame set $SLUG exe <ruta>   (o volvé a registrar con: winegame add ...)"
 }
 
 write_game() {
     mkdir -p "$GAMES_DIR"
-    local f a
+    local f a ts=${INSTALLED_AT:-$(date -Is)}
     f=$(game_file "$SLUG")
+    local tmp="$f.tmp.$$"
     {
         printf 'NAME=%q\n'        "$NAME"
         printf 'SLUG=%q\n'        "$SLUG"
@@ -407,12 +544,23 @@ write_game() {
         printf 'GAME_WINE=%q\n'   "$GAME_WINE"
         printf 'ARGS=('; for a in "${ARGS[@]}"; do printf '%q ' "$a"; done; printf ')\n'
         printf 'ENV=(';  for a in "${ENV[@]}";  do printf '%q ' "$a"; done; printf ')\n'
-        printf 'INSTALLED_AT=%q\n' "$(date -Is)"
-    } > "$f"
+        printf 'INSTALLED_AT=%q\n' "$ts"
+    } > "$tmp"
+    mv -f -- "$tmp" "$f"
     ok "Guardado: $f"
 }
 
 # ------------------------------- comandos -----------------------------------
+
+snapshot_candidate_exes() {
+    local prefix=$1
+    [[ -d $prefix/drive_c ]] || return 0
+    find "$prefix/drive_c" -type f -iname '*.exe' \
+        ! -ipath '*/temp/*' ! -ipath '*/windows/*' \
+        ! -iname 'unins*' ! -iname 'uninstall*' ! -iname '*redist*' \
+        ! -iname 'vcredist*' ! -iname 'dxsetup.exe' ! -iname '*crash*' \
+        -size +400k 2>/dev/null | sort
+}
 
 cmd_install() {
     local name="" setup="" prefix="" exe_arg="" arch="win64" laa=0 reuse=0
@@ -425,8 +573,9 @@ cmd_install() {
             --setup-args) setup_args=${2:?}; shift 2 ;;
             --no-laa) laa=1; shift ;;
             --reuse)  reuse=1; shift ;;
-            -h|--help) cmd_help; exit 0 ;;
-            -*) die "Opción desconocida: $1" ;;
+            -h|--help) cmd_help install; return 0 ;;
+            --) shift; break ;;
+            -*) die "Opción desconocida: $1 (probá: winegame help install)" ;;
             *)
                 if   [[ -z $name  ]]; then name=$1
                 elif [[ -z $setup ]]; then setup=$1
@@ -435,18 +584,22 @@ cmd_install() {
                 shift ;;
         esac
     done
-    [[ -n $name && -n $setup ]] || die "Uso: winegame install <nombre> <setup.exe> [opciones]"
+    [[ -n $name && -n $setup ]] || die "Uso: winegame install <nombre> <setup.exe> [opciones] (ayuda: winegame help install)"
+    setup=$(abs_path "$setup")
     [[ -f $setup ]] || die "No existe el archivo: $setup"
     [[ $arch == win32 || $arch == win64 ]] || die "--arch debe ser win32 o win64"
 
     local slug wine
     slug=$(slugify "$name")
     [[ -n $prefix ]] || prefix="$PREFIX_ROOT/$slug"
+    prefix=$(abs_path "$prefix")
     wine=$(resolve_wine)
     check_i386_runtime "$wine" install
 
+    local old_exe=""
     if [[ -f "$(game_file "$slug")" ]]; then
-        ((reuse)) || die "Ya existe '$slug'. Usá --reuse o eliminá con: winegame remove $slug"
+        ((reuse)) || die "Ya existe '$slug'. Usá --reuse para reinstalar sobre él, o eliminá con: winegame remove $slug"
+        old_exe=$( EXE=""; . "$(game_file "$slug")" 2>/dev/null || true; printf '%s' "${EXE:-}" )
     fi
     if [[ -d $prefix && $reuse -eq 0 ]]; then
         die "El prefix ya existe: $prefix (usá --reuse si querés instalarlo ahí igual)"
@@ -487,16 +640,20 @@ cmd_install() {
          sudo dpkg --add-architecture i386 && sudo apt update
          sudo apt install libc6:i386 libfreetype6:i386 libx11-6:i386 libxext6:i386
        Si se quedó en 'Wow64Install', ese Wine es demasiado viejo para tu sistema.
-       Probá con otro: winegame wine use /ruta/a/bin/wine"
+       Probá con otro: winegame wine use /ruta/a/bin/wine
+       O descargá uno moderno: winegame wine fetch ge --use"
     fi
 
     ensure_prefix_runtime_dlls "$wine" "$prefix"
     ensure_prefix_dxvk "$wine" "$prefix"
 
-    # Marca para detectar después los .exe que creó el instalador.
-    local marker="$CONF_ROOT/.marker.$$"
+    # Instantánea de .exe candidatos antes de instalar: detectar los nuevos
+    # comparando listas evita fallos de -newer con instaladores rápidos o
+    # sistemas de archivos con marcas de tiempo poco precisas.
     mkdir -p "$CONF_ROOT"
-    : > "$marker"
+    local before after
+    before=$(mktemp "$CONF_ROOT/.before.XXXXXX")
+    snapshot_candidate_exes "$prefix" > "$before"
 
     info "Lanzando el instalador. Completá las ventanas de Windows..."
     local -a ienv
@@ -505,56 +662,94 @@ cmd_install() {
 
     local -a sargs=()
     if [[ -n $setup_args ]]; then
-        read -ra sargs <<< "$setup_args"
+        split_args "$setup_args"
+        sargs=("${SPLIT_ARGS[@]}")
     fi
 
-    local rc=0
-    env "${ienv[@]}" "$wine" "$setup" "${sargs[@]}" || rc=$?
-    ((rc == 0)) || { rm -f "$marker"; die "El instalador terminó con código $rc"; }
+    local rc=0 setup_dir
+    setup_dir=$(dirname -- "$setup")
+    (
+        cd -- "$setup_dir" || exit 1
+        env "${ienv[@]}" "$wine" "$setup" "${sargs[@]}"
+    ) || rc=$?
+    if ((rc != 0)); then
+        rm -f -- "$before"
+        if ((prefix_existed == 0)); then
+            rm -rf -- "$prefix"
+            die "El instalador terminó con código $rc. Se borró el prefix recién creado: $prefix"
+        fi
+        die "El instalador terminó con código $rc"
+    fi
 
     # Buscar ejecutables nuevos y razonables.
     local -a found=()
-    if [[ -n $exe_arg ]]; then
-        found=("$exe_arg")
-    else
-        mapfile -t found < <(
-            find "$prefix/drive_c" -type f -iname '*.exe' -newer "$marker" \
-                ! -ipath '*/temp/*' ! -ipath '*/windows/*' \
-                ! -iname 'unins*' ! -iname 'uninstall*' ! -iname '*redist*' \
-                ! -iname 'vcredist*' ! -iname 'dxsetup.exe' ! -iname '*crash*' \
-                -size +400k 2>/dev/null | sort
-        )
-    fi
-    rm -f "$marker"
-
     local exe=""
-    if [[ ${#found[@]} -eq 0 ]]; then
-        warn "No detecté ningún ejecutable nuevo."
-        read -rp "Ruta del ejecutable del juego (Enter para cancelar): " exe
-        [[ -n $exe ]] || die "Instalación sin registrar. Podés hacerlo luego con: winegame add ..."
-    elif [[ ${#found[@]} -eq 1 ]]; then
-        exe=${found[0]}
-        ok "Ejecutable detectado: $exe"
+    if [[ -n $exe_arg ]]; then
+        exe_arg=$(abs_path "$exe_arg")
+        [[ -f $exe_arg ]] || { rm -f -- "$before"; die "No existe el ejecutable indicado con --exe: $exe_arg"; }
+        exe=$exe_arg
+        ok "Ejecutable indicado: $exe"
+    elif [[ -n $old_exe && -f $old_exe ]]; then
+        # Reinstalación con --reuse: el instalador suele sobrescribir el mismo
+        # .exe, así que no aparece como "nuevo"; conservamos el ya registrado.
+        exe=$old_exe
+        ok "Ejecutable existente: $exe"
     else
-        printf 'Ejecutables encontrados:\n'
-        local i
-        for i in "${!found[@]}"; do
-            printf '  %2d) %s\n' "$((i + 1))" "${found[$i]}"
-        done
-        read -rp "Elegí el del juego [1]: " i
-        i=${i:-1}
-        exe=${found[$((i - 1))]:-}
-        [[ -n $exe ]] || die "Selección inválida"
+        after=$(mktemp "$CONF_ROOT/.after.XXXXXX")
+        snapshot_candidate_exes "$prefix" > "$after"
+        mapfile -t found < <(comm -13 "$before" "$after")
+        if [[ ${#found[@]} -eq 0 ]]; then
+            # Puede ser una reinstalación sobre un prefix reutilizado donde el
+            # instalador reescribió archivos existentes. Usamos los candidatos
+            # actuales como alternativa.
+            mapfile -t found < "$after"
+            if [[ ${#found[@]} -gt 0 ]]; then
+                warn "No detecté ejecutables nuevos; reviso los que ya había en el prefix."
+            fi
+        fi
+        rm -f -- "$after"
+        rm -f -- "$before"
+        if [[ ${#found[@]} -eq 0 ]]; then
+            if [[ ! -t 0 ]]; then
+                die "No detecté ningún ejecutable nuevo en el prefix.
+       Revisá $prefix/drive_c o registralo luego con:
+         winegame add \"$name\" /ruta/al/juego.exe --prefix \"$prefix\""
+            fi
+            warn "No detecté ningún ejecutable nuevo."
+            read -rp "Ruta del ejecutable del juego (Enter para cancelar): " exe || exe=""
+            exe=$(abs_path "$exe")
+            [[ -n $exe ]] || die "Instalación sin registrar. Podés hacerlo luego con: winegame add \"$name\" /ruta/al/juego.exe --prefix \"$prefix\""
+        elif [[ ${#found[@]} -eq 1 ]]; then
+            exe=${found[0]}
+            ok "Ejecutable detectado: $exe"
+        else
+            printf 'Ejecutables encontrados:\n'
+            local i
+            for i in "${!found[@]}"; do
+                printf '  %2d) %s\n' "$((i + 1))" "${found[$i]}"
+            done
+            if [[ ! -t 0 ]]; then
+                die "Hay varios ejecutables. Repetí el comando con --exe <ruta> para elegir uno."
+            fi
+            read -rp "Elegí el del juego [1]: " i || i=""
+            i=${i:-1}
+            [[ $i =~ ^[0-9]+$ ]] || die "Selección inválida: $i"
+            exe=${found[$((i - 1))]:-}
+            [[ -n $exe ]] || die "Selección inválida: $i"
+        fi
     fi
+    rm -f -- "$before"
     [[ -f $exe ]] || die "No existe: $exe"
 
     NAME=$name
     SLUG=$slug
     PREFIX=$prefix
     EXE=$exe
-    WORKDIR=$(dirname "$exe")
+    WORKDIR=$(dirname -- "$exe")
     GAME_WINE=""
-    ARGS=(); ENV=()
+    ARGS=()
+    ENV=('WINEDLLOVERRIDES=mscoree,mshtml=')
+    INSTALLED_AT=$(date -Is)
     write_game
     echo
     ok "Listo. Lanzalo con: winegame run $slug"
@@ -569,15 +764,8 @@ cmd_dlc() {
             --)
                 shift
                 while (($#)); do setups+=("$1"); shift; done ;;
-            -h|--help)
-                cat <<'EOF'
-Uso: winegame dlc <juego> <setup_dlc.exe> [más setups...] [--setup-args "..."]
-
-Instala uno o más DLCs dentro del prefix del juego indicado, sin crear un
-prefix nuevo ni registrar otro juego. Útil para DLCs de GOG (setup_*.exe).
-EOF
-                return 0 ;;
-            -*) die "Opción desconocida: $1" ;;
+            -h|--help) cmd_help dlc; return 0 ;;
+            -*) die "Opción desconocida: $1 (probá: winegame help dlc)" ;;
             *)
                 if [[ -z $name ]]; then name=$1
                 else setups+=("$1")
@@ -590,7 +778,9 @@ EOF
     load_game "$name"
     [[ -d $PREFIX ]] || die "No existe el prefix del juego: $PREFIX"
     local s
-    for s in "${setups[@]}"; do
+    for i in "${!setups[@]}"; do
+        setups[$i]=$(abs_path "${setups[$i]}")
+        s=${setups[$i]}
         [[ -f $s ]] || die "No existe el archivo: $s"
     done
     local wine
@@ -604,7 +794,8 @@ EOF
 
     local -a sargs=()
     if [[ -n $setup_args ]]; then
-        read -ra sargs <<< "$setup_args"
+        split_args "$setup_args"
+        sargs=("${SPLIT_ARGS[@]}")
     fi
     installer_env "$PREFIX" 0
 
@@ -629,12 +820,15 @@ EOF
 }
 
 cmd_add() {
-    local name="" exe="" prefix="" wine=""
+    local name="" exe="" prefix="" wine="" force=0
     while (($#)); do
         case $1 in
             --prefix) prefix=${2:?}; shift 2 ;;
             --wine)   wine=${2:?}; shift 2 ;;
-            -*) die "Opción desconocida: $1" ;;
+            --force|-f) force=1; shift ;;
+            -h|--help) cmd_help add; return 0 ;;
+            --) shift; break ;;
+            -*) die "Opción desconocida: $1 (probá: winegame help add)" ;;
             *)
                 if   [[ -z $name ]]; then name=$1
                 elif [[ -z $exe  ]]; then exe=$1
@@ -644,21 +838,47 @@ cmd_add() {
         esac
     done
     [[ -n $name && -n $exe ]] || die "Uso: winegame add <nombre> <juego.exe> [--prefix DIR] [--wine BIN]"
+    exe=$(abs_path "$exe")
     [[ -f $exe ]] || die "No existe el ejecutable: $exe"
     local slug
     slug=$(slugify "$name")
-    [[ -n $prefix ]] || prefix="$PREFIX_ROOT/$slug"
+    if [[ -f "$(game_file "$slug")" ]] && ((!force)); then
+        die "Ya existe un juego con id '$slug'. Usá --force para sobrescribirlo o winegame remove $slug"
+    fi
+    if [[ -z $prefix ]]; then
+        # Si el .exe está dentro de un prefix de Wine, deducirlo solo.
+        case "$exe" in
+            */drive_c/*) prefix=${exe%%/drive_c/*} ;;
+            *)          prefix="$PREFIX_ROOT/$slug" ;;
+        esac
+    fi
+    prefix=$(abs_path "$prefix")
     [[ -d $prefix ]] || die "No existe el prefix: $prefix (crealo con 'winegame install' o pasá --prefix)"
-    [[ -z $wine || -x $wine ]] || die "Wine no ejecutable: $wine"
+    if [[ -n $wine ]]; then
+        wine=$(abs_path "$wine")
+        [[ -x $wine ]] || die "Wine no ejecutable: $wine"
+    fi
 
     NAME=$name; SLUG=$slug; PREFIX=$prefix; EXE=$exe
-    WORKDIR=$(dirname "$exe"); GAME_WINE=$wine
-    ARGS=(); ENV=()
+    WORKDIR=$(dirname -- "$exe"); GAME_WINE=$wine
+    ARGS=(); ENV=('WINEDLLOVERRIDES=mscoree,mshtml=')
+    INSTALLED_AT=$(date -Is)
     write_game
     ok "Registrado. Lanzalo con: winegame run $slug"
 }
 
 cmd_run() {
+    local dry_run=0 verbose=0
+    while (($#)); do
+        case $1 in
+            --dry-run|-n) dry_run=1; shift ;;
+            --verbose|-v) verbose=1; shift ;;
+            -h|--help) cmd_help run; return 0 ;;
+            --) shift; break ;;
+            -*) die "Opción desconocida: $1 (usá -- antes de los argumentos del juego)" ;;
+            *) break ;;
+        esac
+    done
     [[ $# -ge 1 ]] || die "Uso: winegame run <juego> [--] [argumentos...]"
     local name=$1
     shift
@@ -670,67 +890,169 @@ cmd_run() {
     check_i386_runtime "$wine" run
     ensure_prefix_runtime_dlls "$wine" "$PREFIX"
     ensure_prefix_dxvk "$wine" "$PREFIX"
+    ((verbose)) && WINEGAME_VERBOSE=1
     base_env
-    cd -- "$WORKDIR" 2>/dev/null || true
-    exec env "${BASE_ENV[@]}" "${ENV[@]}" "$wine" "$EXE" "${ARGS[@]}" "$@"
+    run_env
+    if [[ ! -d $WORKDIR ]]; then
+        local alt
+        alt=$(dirname -- "$EXE")
+        warn "El directorio de trabajo no existe: $WORKDIR; uso $alt"
+        WORKDIR=$alt
+    fi
+    if ((dry_run)); then
+        printf 'cd %q\n' "$WORKDIR"
+        printf 'env'
+        local x
+        for x in "${RUN_ENV[@]}" "$wine" "$EXE" "${ARGS[@]}" "$@"; do
+            printf ' %q' "$x"
+        done
+        printf '\n'
+        return 0
+    fi
+    cd -- "$WORKDIR" || die "No se puede entrar al directorio de trabajo: $WORKDIR"
+    exec env "${RUN_ENV[@]}" "$wine" "$EXE" "${ARGS[@]}" "$@"
 }
 
 cmd_list() {
+    local quiet=0
+    while (($#)); do
+        case $1 in
+            -q|--quiet) quiet=1; shift ;;
+            -h|--help) cmd_help list; return 0 ;;
+            *) die "Uso: winegame list [--quiet]" ;;
+        esac
+    done
     mkdir -p "$GAMES_DIR"
     local f any=0
-    printf '%-24s %-28s %s\n' "ID" "NOMBRE" "EJECUTABLE"
-    printf '%-24s %-28s %s\n' "------------------------" "----------------------------" "------------------------------"
+    local -a rows=()
+    local id name exe prefix state rec
+    local id_w=2 name_w=6 state_w=6 exe_w=10
     for f in "$GAMES_DIR"/*.conf; do
         [[ -e $f ]] || continue
         any=1
-        (
-            NAME=""; SLUG=""; EXE=""; PREFIX=""
-            . "$f"
-            printf '%-24s %-28s %s\n' "${SLUG:-?}" "${NAME:-?}" "${EXE:-}"
-        )
+        id=${f##*/}; id=${id%.conf}
+        rec=$( NAME=""; SLUG=""; EXE=""; PREFIX=""; . "$f" 2>/dev/null || true
+               printf '%s\x1f%s\x1f%s\x1f%s' "${SLUG:-$id}" "${NAME:-$id}" "${EXE:-}" "${PREFIX:-}" )
+        IFS=$'\x1f' read -r id name exe prefix <<< "$rec"
+        [[ -n $id ]] || id=${f##*/}
+        [[ -n $name ]] || name=$id
+        if [[ -z $exe ]]; then
+            state="sin exe"
+        elif [[ ! -f $exe ]]; then
+            state="falta exe"
+        elif [[ ! -d $prefix ]]; then
+            state="falta prefix"
+        else
+            state="ok"
+        fi
+        if ((quiet)); then
+            printf '%s\n' "$id"
+            continue
+        fi
+        rows+=("$id"$'\x1f'"$name"$'\x1f'"$state"$'\x1f'"$exe")
+        ((${#id} > id_w)) && id_w=${#id}
+        ((${#name} > name_w)) && name_w=${#name}
+        ((${#state} > state_w)) && state_w=${#state}
+        ((${#exe} > exe_w)) && exe_w=${#exe}
     done
-    ((any)) || echo "(no hay juegos registrados)"
+    if ((quiet)); then
+        return 0
+    fi
+    if ((!any)); then
+        echo "(no hay juegos registrados)"
+        return 0
+    fi
+    local id_dashes name_dashes state_dashes
+    printf -v id_dashes '%*s' "$id_w" ''; id_dashes=${id_dashes// /-}
+    printf -v name_dashes '%*s' "$name_w" ''; name_dashes=${name_dashes// /-}
+    printf -v state_dashes '%*s' "$state_w" ''; state_dashes=${state_dashes// /-}
+    printf '%-*s  %-*s  %-*s  %s\n' "$id_w" "ID" "$name_w" "NOMBRE" "$state_w" "ESTADO" "EJECUTABLE"
+    printf '%-*s  %-*s  %-*s  %s\n' "$id_w" "$id_dashes" "$name_w" "$name_dashes" "$state_w" "$state_dashes" "------------------------------"
+    local row
+    for row in "${rows[@]}"; do
+        IFS=$'\x1f' read -r id name state exe <<< "$row"
+        printf '%-*s  %-*s  %-*s  %s\n' "$id_w" "$id" "$name_w" "$name" "$state_w" "$state" "$exe"
+    done
 }
 
 cmd_show() {
+    if [[ ${1:-} == -h || ${1:-} == --help ]]; then cmd_help show; return 0; fi
     [[ $# -ge 1 ]] || die "Uso: winegame show <juego>"
     load_game "$1"
+    local wine_eff="" wine_note="" pflag="" eflag=""
+    if [[ -n $GAME_WINE ]]; then
+        wine_eff=$GAME_WINE; wine_note="Wine del juego"
+    elif [[ -n ${WINEGAME_WINE:-} ]]; then
+        wine_eff=$WINEGAME_WINE; wine_note="WINEGAME_WINE"
+    elif [[ -n $WINE_DEFAULT ]]; then
+        wine_eff=$WINE_DEFAULT; wine_note="Wine por defecto"
+    else
+        wine_eff=$(resolve_wine_optional)
+        [[ -n $wine_eff ]] && wine_note="autodetectado"
+    fi
+    [[ -d $PREFIX ]] || pflag="  (no existe)"
+    [[ -f $EXE ]] || eflag="  (falta)"
     printf '%s%s%s\n' "$C_BLD" "$NAME" "$C_RST"
     printf '  id:        %s\n' "$SLUG"
-    printf '  prefix:    %s\n' "$PREFIX"
-    printf '  exe:       %s\n' "$EXE"
+    printf '  prefix:    %s%s\n' "$PREFIX" "$pflag"
+    printf '  exe:       %s%s\n' "$EXE" "$eflag"
     printf '  workdir:   %s\n' "$WORKDIR"
-    printf '  wine:      %s\n' "${GAME_WINE:-(por defecto: $(resolve_wine))}"
+    if [[ -n $wine_eff ]]; then
+        printf '  wine:      %s (%s)\n' "$wine_eff" "$wine_note"
+    else
+        printf '  wine:      (no configurado)\n'
+    fi
     printf '  args:      %s\n' "${ARGS[*]:-}"
     local e
     if ((${#ENV[@]})); then
         for e in "${ENV[@]}"; do printf '  env:       %s\n' "$e"; done
+    else
+        printf '  env:       (ninguna)\n'
     fi
-    printf '  instalado: %s\n' "$INSTALLED_AT"
+    printf '  instalado: %s\n' "${INSTALLED_AT:-(desconocido)}"
 }
 
 cmd_set() {
-    [[ $# -ge 3 ]] || die "Uso: winegame set <juego> <exe|workdir|wine|args> <valor>"
+    if [[ ${1:-} == -h || ${1:-} == --help ]]; then cmd_help set; return 0; fi
+    [[ $# -ge 3 ]] || die "Uso: winegame set <juego> <exe|workdir|prefix|wine|args> <valor>"
     local name=$1 key=$2 val=$3
     load_game "$name"
     case $key in
-        exe)     EXE=$val; WORKDIR=$(dirname "$EXE") ;;
-        workdir) WORKDIR=$val ;;
-        wine)    GAME_WINE=$val ;;
-        args)    read -ra ARGS <<< "$val" ;;
-        *)       die "Clave desconocida: $key (exe, workdir, wine, args)" ;;
+        exe)
+            [[ -n $val ]] || die "El ejecutable no puede estar vacío"
+            EXE=$(abs_path "$val")
+            WORKDIR=$(dirname -- "$EXE") ;;
+        workdir)
+            [[ -n $val ]] || die "El directorio de trabajo no puede estar vacío"
+            WORKDIR=$(abs_path "$val") ;;
+        prefix)
+            [[ -n $val ]] || die "El prefix no puede estar vacío"
+            PREFIX=$(abs_path "$val") ;;
+        wine)
+            if [[ -n $val ]]; then
+                val=$(abs_path "$val")
+                [[ -x $val ]] || die "Wine no ejecutable: $val"
+            fi
+            GAME_WINE=$val ;;
+        args)
+            split_args "$val"
+            ARGS=("${SPLIT_ARGS[@]}") ;;
+        *) die "Clave desconocida: $key (exe, workdir, prefix, wine, args)" ;;
     esac
     write_game
 }
 
 cmd_env() {
+    if [[ ${1:-} == -h || ${1:-} == --help ]]; then cmd_help env; return 0; fi
     [[ $# -ge 1 ]] || die "Uso: winegame env <juego> [--unset CLAVE ...] [CLAVE=VALOR ...]"
     local name=$1
     shift
     load_game "$name"
     if (($# == 0)); then
         local e
-        for e in "${ENV[@]:-}"; do printf '%s\n' "$e"; done
+        for e in "${ENV[@]:-}"; do
+            [[ -n $e ]] && printf '%s\n' "$e"
+        done
         return 0
     fi
 
@@ -741,9 +1063,13 @@ cmd_env() {
             --unset|-u)
                 shift
                 [[ $# -ge 1 ]] || die "Falta la clave para --unset"
+                [[ $1 =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "Nombre de variable inválido: $1"
                 unset_keys+=("$1"); shift ;;
+            --help|-h) cmd_help env; return 0 ;;
             *)
                 [[ $1 == *=* ]] || die "Variable inválida (falta =): $1"
+                k=${1%%=*}
+                [[ $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "Nombre de variable inválido: $k"
                 add_vals+=("$1"); shift ;;
         esac
     done
@@ -768,43 +1094,81 @@ cmd_env() {
 }
 
 cmd_edit() {
+    if [[ ${1:-} == -h || ${1:-} == --help ]]; then cmd_help edit; return 0; fi
     [[ $# -ge 1 ]] || die "Uso: winegame edit <juego>"
     local f
     f=$(game_file "$1")
-    [[ -f $f ]] || die "No existe: $1"
-    "${EDITOR:-nano}" "$f"
+    [[ -f $f ]] || die "No existe el juego '$1'.$(available_games_hint)"
+    local ed=${EDITOR:-nano}
+    local -a ed_cmd=()
+    split_args "$ed"
+    ed_cmd=("${SPLIT_ARGS[@]}")
+    ((${#ed_cmd[@]} > 0)) || { ed_cmd=(nano); }
+    need "${ed_cmd[0]}"
+    "${ed_cmd[@]}" "$f"
 }
 
 cmd_remove() {
-    [[ $# -ge 1 ]] || die "Uso: winegame remove <juego> [--purge]"
-    local name=$1 purge=0
-    if [[ ${2:-} == --purge ]]; then purge=1; fi
+    local name="" purge=0 yes=0
+    while (($#)); do
+        case $1 in
+            --purge) purge=1; shift ;;
+            --yes|-y) yes=1; shift ;;
+            -h|--help) cmd_help remove; return 0 ;;
+            --) shift; break ;;
+            -*) die "Opción desconocida: $1 (probá: winegame help remove)" ;;
+            *)
+                if [[ -z $name ]]; then name=$1; else die "Sobra el argumento: $1"; fi
+                shift ;;
+        esac
+    done
+    [[ -n $name ]] || die "Uso: winegame remove <juego> [--purge] [--yes]"
     load_game "$name"
-    local a
-    read -rp "¿Quitar '$NAME' de la lista? [s/N] " a
-    [[ $a == [sS]* ]] || { echo "Cancelado."; return 0; }
-    rm -f "$(game_file "$name")"
+    if ((!yes)); then
+        confirm "¿Quitar '$NAME' de la lista?" || { echo "Cancelado."; return 0; }
+    fi
+    rm -f "$(game_file "$SLUG")"
     ok "Eliminado de la lista."
     if ((purge)); then
-        read -rp "¿Borrar también TODOS los archivos de $PREFIX? [s/N] " a
-        if [[ $a == [sS]* ]]; then
-            rm -rf -- "$PREFIX"
-            ok "Prefix borrado: $PREFIX"
+        local p h root conf
+        p=$(abs_path "${PREFIX:-}")
+        h=$(abs_path "$HOME")
+        root=$(abs_path "$PREFIX_ROOT")
+        conf=$(abs_path "$CONF_ROOT")
+        if [[ -z $p || $p == / || $p == "$h" || $p == "$root" || $p == "$conf" ]]; then
+            warn "No voy a borrar una ruta peligrosa como prefix: ${PREFIX:-<vacío>}"
+            return 0
         fi
+        if [[ ! -e $PREFIX ]]; then
+            info "El prefix no existe, no hay nada que borrar: $PREFIX"
+            return 0
+        fi
+        if ((!yes)); then
+            confirm "¿Borrar también TODOS los archivos de $PREFIX?" || { echo "Prefix conservado."; return 0; }
+        fi
+        rm -rf -- "$PREFIX"
+        ok "Prefix borrado: $PREFIX"
     fi
 }
 
 cmd_tool() {
-    [[ $# -ge 2 ]] || die "Uso: winegame $1 <juego> [argumentos...]"
-    local tool=$1 name=$2
+    local tool=$1
+    if [[ ${2:-} == -h || ${2:-} == --help ]]; then cmd_help "$tool"; return 0; fi
+    [[ $# -ge 2 ]] || die "Uso: winegame $tool <juego> [argumentos...]"
+    local name=$2
     load_game "$name"
     local wine
     wine=$(resolve_wine)
     check_i386_runtime "$wine" run
     ensure_prefix_runtime_dlls "$wine" "$PREFIX"
-    shift 2
+    ensure_prefix_dxvk "$wine" "$PREFIX"
     base_env
-    env "${BASE_ENV[@]}" "$wine" "$tool" "$@"
+    run_env
+    shift 2
+    if [[ -d $WORKDIR ]]; then
+        cd -- "$WORKDIR" || true
+    fi
+    exec env "${RUN_ENV[@]}" "$wine" "$tool" "$@"
 }
 
 set_default_wine() {
@@ -857,8 +1221,12 @@ fetch_ge() {
     need curl
     need tar
     need sha512sum
-    [[ $want == latest ]] && tag=$(ge_latest_tag) || tag=$want
-    [[ -n $tag ]] || die "No pude obtener la versión de GE-Proton desde GitHub"
+    if [[ $want == latest ]]; then
+        tag=$(ge_latest_tag || true)
+        [[ -n $tag ]] || die "No pude obtener la última versión de GE-Proton desde GitHub (revisá la conexión o pasá una versión concreta)"
+    else
+        tag=$want
+    fi
     [[ -d "$WINE_STORE/$tag" ]] && die "GE-Proton $tag ya está instalado en $WINE_STORE/$tag (borralo con: winegame wine rm $tag)"
     check_free_space
 
@@ -913,8 +1281,12 @@ fetch_kron4ek() {
     need curl
     need tar
     need sha256sum
-    [[ $want == latest ]] && tag=$(kron_latest_tag) || tag=$want
-    [[ -n $tag ]] || die "No pude obtener una versión de Kron4ek"
+    if [[ $want == latest ]]; then
+        tag=$(kron_latest_tag || true)
+        [[ -n $tag ]] || die "No pude obtener la última versión de Kron4ek desde GitHub (revisá la conexión o pasá una versión concreta)"
+    else
+        tag=$want
+    fi
     [[ -d "$WINE_STORE/wine-$tag-staging" ]] && die "Kron4ek $tag ya está instalado (borralo con: winegame wine rm wine-$tag-staging)"
     check_free_space
 
@@ -943,11 +1315,11 @@ fetch_kron4ek() {
 }
 
 maybe_use_new() {
-    local bin=$1 tag=$2 use=$3 a
+    local bin=$1 tag=$2 use=$3 a=""
     if ((use)); then
         set_default_wine "$bin"
     elif [[ -t 0 && -t 1 ]]; then
-        read -rp "¿Usar $tag como Wine por defecto? [s/N] " a
+        read -rp "¿Usar $tag como Wine por defecto? [s/N] " a || a=""
         [[ $a == [sS]* ]] && set_default_wine "$bin"
     fi
     printf 'Binario: %s\n' "$bin"
@@ -962,8 +1334,8 @@ cmd_wine_fetch() {
             --use|-u)  use=1; shift ;;
             ge|ge-proton|proton) src=ge; shift ;;
             kron4ek|kron)        src=kron4ek; shift ;;
-            -h|--help) cmd_help; exit 0 ;;
-            -*) die "Opción desconocida: $1" ;;
+            -h|--help) cmd_help fetch; return 0 ;;
+            -*) die "Opción desconocida: $1 (probá: winegame help fetch)" ;;
             *) [[ -z $ver ]] || die "Sobra el argumento: $1"; ver=$1; shift ;;
         esac
     done
@@ -971,8 +1343,8 @@ cmd_wine_fetch() {
     if ((list)); then
         need curl
         case $src in
-            ge)      ge_all_tags ;;
-            kron4ek) gh_tags "https://api.github.com/repos/Kron4ek/Wine-Builds/releases?per_page=25" | grep -viE 'rc|proton' ;;
+            ge)      ge_all_tags || true ;;
+            kron4ek) gh_tags "https://api.github.com/repos/Kron4ek/Wine-Builds/releases?per_page=25" | grep -viE 'rc|proton' || true ;;
         esac
         return 0
     fi
@@ -984,14 +1356,29 @@ cmd_wine_fetch() {
 }
 
 cmd_wine_remove() {
-    local name=${1:?}
+    local name="" yes=0
+    while (($#)); do
+        case $1 in
+            --yes|-y) yes=1; shift ;;
+            -h|--help) cmd_help wine-remove; return 0 ;;
+            -*) die "Opción desconocida: $1 (probá: winegame help wine-remove)" ;;
+            *)
+                if [[ -z $name ]]; then name=$1; else die "Sobra el argumento: $1"; fi
+                shift ;;
+        esac
+    done
+    [[ -n $name ]] || die "Uso: winegame wine remove <nombre> [--yes]"
+    [[ $name != . && $name != .. && $name != */* ]] || die "Nombre de Wine inválido: $name"
     local dir="$WINE_STORE/$name"
-    [[ -d $dir ]] || die "No existe un Wine descargado llamado '$name'"
-    local a
-    read -rp "¿Borrar $dir? [s/N] " a
-    [[ $a == [sS]* ]] || { echo "Cancelado."; return 0; }
+    [[ -d $dir ]] || die "No existe un Wine descargado llamado '$name' (mirá: winegame wine ls)"
+    if ((!yes)); then
+        confirm "¿Borrar $dir?" || { echo "Cancelado."; return 0; }
+    fi
     if [[ ${WINE_DEFAULT:-} == "$dir/bin/wine" ]]; then
-        warn "Ese era el Wine por defecto; elegí otro con: winegame wine use <ruta>"
+        mkdir -p "$CONF_ROOT"
+        printf 'WINE_DEFAULT=%q\nI386_LIBS=%q\n' "" "${I386_LIBS:-}" > "$DEFAULTS"
+        WINE_DEFAULT=""
+        warn "Ese era el Wine por defecto; quedó sin configurar (elegí otro con: winegame wine use <ruta>)"
     fi
     rm -rf -- "$dir"
     ok "Borrado: $dir"
@@ -999,14 +1386,17 @@ cmd_wine_remove() {
 
 cmd_wine() {
     case ${1:-show} in
+        -h|--help) cmd_help wine; return 0 ;;
         show|current)
             resolve_wine ;;
         ls|list)
             wine_candidates ;;
         use)
             [[ -n ${2:-} ]] || die "Uso: winegame wine use /ruta/a/bin/wine"
-            [[ -x $2 ]] || die "No es ejecutable: $2"
-            set_default_wine "$2"
+            local w
+            w=$(abs_path "$2")
+            [[ -x $w ]] || die "No es ejecutable: $w"
+            set_default_wine "$w"
             ;;
         fetch|download|install)
             shift
@@ -1020,10 +1410,14 @@ cmd_wine() {
 }
 
 cmd_paths() {
+    if [[ ${1:-} == -h || ${1:-} == --help ]]; then cmd_help paths; return 0; fi
+    local w
+    w=$(resolve_wine_optional)
     printf 'config:      %s\n' "$CONF_ROOT"
     printf 'juegos:      %s\n' "$GAMES_DIR"
     printf 'prefixes:    %s\n' "$PREFIX_ROOT"
-    printf 'wine:        %s\n' "$(resolve_wine)"
+    printf 'wine store:  %s\n' "$WINE_STORE"
+    printf 'wine:        %s\n' "${w:-(ninguno configurado)}"
     if [[ -n ${I386_LIBS:-} ]]; then
         printf 'libs i386:   %s\n' "$I386_LIBS"
     fi
@@ -1079,14 +1473,7 @@ cmd_deps() {
     case ${1:-} in
         "") ;;
         --install|-i) do_install=1 ;;
-        -h|--help)
-            cat <<'EOF'
-Uso: winegame deps [--install]
-
-Comprueba las librerías de 32 bits que necesita el Wine configurado
-(loader, X11, ALSA, Wayland, etc.). Con --install las instala con apt.
-EOF
-            return 0 ;;
+        -h|--help) cmd_help deps; return 0 ;;
         *) die "Uso: winegame deps [--install]" ;;
     esac
 
@@ -1143,58 +1530,469 @@ EOF
     fi
 }
 
+cmd_doctor() {
+    if [[ ${1:-} == -h || ${1:-} == --help ]]; then cmd_help doctor; return 0; fi
+    local errors=0 warnings=0
+    local wine cfg ver lib
+    local -a missing=()
+
+    info "Revisando la instalación de winegame"
+
+    if mkdir -p "$CONF_ROOT" "$GAMES_DIR" 2>/dev/null && [[ -w $CONF_ROOT ]]; then
+        ok "Configuración escribible: $CONF_ROOT"
+    else
+        printf '%sError:%s no puedo escribir en %s\n' "$C_RED" "$C_RST" "$CONF_ROOT" >&2
+        errors=$((errors + 1))
+    fi
+
+    cfg="${GAME_WINE:-${WINEGAME_WINE:-${WINE_DEFAULT:-}}}"
+    wine=$(resolve_wine_optional)
+    if [[ -n $cfg && ! -x $cfg ]]; then
+        printf '%sError:%s el Wine configurado no es ejecutable: %s\n' "$C_RED" "$C_RST" "$cfg" >&2
+        errors=$((errors + 1))
+    elif [[ -z $wine ]]; then
+        warn "No hay ningún Wine configurado ni en PATH."
+        printf '       Descargá uno con: winegame wine fetch ge --use\n'
+        printf '       O elegí uno con:  winegame wine use /ruta/a/bin/wine\n'
+        errors=$((errors + 1))
+    else
+        ver=$(timeout 15 "$wine" --version 2>/dev/null | head -n1 || true)
+        if [[ -n $ver ]]; then
+            ok "Wine: $wine ($ver)"
+        else
+            warn "Wine: $wine (no respondió a --version)"
+            warnings=$((warnings + 1))
+        fi
+        while IFS= read -r lib; do
+            [[ -n $lib ]] && missing+=("$lib")
+        done < <(missing_i386_libs "$wine")
+        if ((${#missing[@]} > 0)); then
+            warn "Faltan librerías de 32 bits: ${missing[*]}"
+            printf '       Revisalas/instalalas con: winegame deps\n'
+            warnings=$((warnings + 1))
+        else
+            ok "Librerías de 32 bits: sin faltantes detectados"
+        fi
+    fi
+
+    local tool missing_tools=()
+    for tool in curl tar sha256sum sha512sum; do
+        command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
+    done
+    if ((${#missing_tools[@]} > 0)); then
+        warn "Faltan herramientas: ${missing_tools[*]} (necesarias para wine fetch)"
+        warnings=$((warnings + 1))
+    else
+        ok "Herramientas básicas: curl, tar, sha256sum, sha512sum"
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        ok "Python 3: disponible para la TUI"
+    else
+        warn "python3 no está instalado: la TUI no va a funcionar"
+        warnings=$((warnings + 1))
+    fi
+
+    if [[ -n ${DISPLAY:-} || -n ${WAYLAND_DISPLAY:-} ]]; then
+        ok "Entorno gráfico detectado (DISPLAY/WAYLAND_DISPLAY)"
+    else
+        warn "Sin DISPLAY ni WAYLAND_DISPLAY: los juegos con ventana no podrán abrirse"
+        warnings=$((warnings + 1))
+    fi
+
+    local f slug gname exe prefix gwine n_games=0 n_bad=0 rec
+    for f in "$GAMES_DIR"/*.conf; do
+        [[ -e $f ]] || continue
+        n_games=$((n_games + 1))
+        slug=${f##*/}; slug=${slug%.conf}
+        rec=$( NAME=""; SLUG=""; EXE=""; PREFIX=""; GAME_WINE=""; . "$f" 2>/dev/null || true
+               printf '%s\x1f%s\x1f%s\x1f%s\x1f%s' "${SLUG:-$slug}" "${NAME:-$slug}" "${EXE:-}" "${PREFIX:-}" "${GAME_WINE:-}" )
+        IFS=$'\x1f' read -r slug gname exe prefix gwine <<< "$rec"
+        local bad=0
+        if [[ -z $exe || ! -f $exe ]]; then
+            printf '%sError:%s juego %s: falta el ejecutable: %s\n' "$C_RED" "$C_RST" "${slug}" "${exe:-(sin configurar)}" >&2
+            bad=1
+        fi
+        if [[ -z $prefix || ! -d $prefix ]]; then
+            printf '%sError:%s juego %s: falta el prefix: %s\n' "$C_RED" "$C_RST" "${slug}" "${prefix:-(sin configurar)}" >&2
+            bad=1
+        fi
+        if [[ -n $gwine && ! -x $gwine ]]; then
+            printf '%sError:%s juego %s: el Wine propio no es ejecutable: %s\n' "$C_RED" "$C_RST" "${slug}" "$gwine" >&2
+            bad=1
+        fi
+        if ((bad)); then
+            n_bad=$((n_bad + 1))
+            errors=$((errors + 1))
+        else
+            ok "Juego: ${gname} (${slug})"
+        fi
+    done
+    if ((n_games == 0)); then
+        info "Todavía no hay juegos registrados (probá: winegame install \"Mi Juego\" /ruta/Setup.exe)"
+    elif ((n_bad == 0)); then
+        ok "Los $n_games juegos registrados están completos"
+    fi
+
+    printf '\n'
+    if ((errors > 0)); then
+        printf '%sResumen: %d error(es), %d aviso(s).%s\n' "$C_RED$C_BLD" "$errors" "$warnings" "$C_RST" >&2
+        return 1
+    elif ((warnings > 0)); then
+        printf '%sResumen: todo listo, con %d aviso(s).%s\n' "$C_YEL" "$warnings" "$C_RST"
+    else
+        printf '%sResumen: todo listo.%s\n' "$C_GRN$C_BLD" "$C_RST"
+    fi
+    return 0
+}
+
+cmd_completions() {
+    local shell=${1:-bash}
+    case $shell in
+        bash)
+            cat <<'EOF'
+# Completado para bash: agregá esto a ~/.bashrc con
+#   eval "$(winegame completions bash)"
+_winegame() {
+    shopt -s extglob
+    local cur prev cmd sub i
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local cmds="install dlc add run play list show set env edit remove winecfg regedit cmd wine deps doctor paths docs tui help completions"
+    local games=""
+    if (( COMP_CWORD >= 2 )); then
+        cmd="${COMP_WORDS[1]}"
+        if [[ $cmd == @(run|play|show|set|env|edit|remove|rm|dlc|winecfg|regedit|cmd) ]]; then
+            if (( COMP_CWORD == 2 )); then
+                games=$(winegame list --quiet 2>/dev/null)
+                COMPREPLY=( $(compgen -W "$games" -- "$cur") )
+                return 0
+            fi
+        fi
+    fi
+    if (( COMP_CWORD == 1 )); then
+        COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
+        return 0
+    fi
+    case "$cmd" in
+        set)
+            if (( COMP_CWORD == 3 )); then
+                COMPREPLY=( $(compgen -W "exe workdir prefix wine args" -- "$cur") )
+            fi ;;
+        env)
+            if [[ $prev == --unset || $prev == -u ]]; then
+                local g="${COMP_WORDS[2]}"
+                local vars
+                vars=$(winegame env "$g" 2>/dev/null | cut -d= -f1)
+                COMPREPLY=( $(compgen -W "$vars" -- "$cur") )
+            fi ;;
+        wine)
+            if (( COMP_CWORD == 2 )); then
+                COMPREPLY=( $(compgen -W "show ls use fetch remove" -- "$cur") )
+            elif [[ ${COMP_WORDS[2]} == @(use|ls) ]]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            elif [[ ${COMP_WORDS[2]} == @(fetch|download|install) ]]; then
+                COMPREPLY=( $(compgen -W "ge kron4ek --list --use" -- "$cur") )
+            elif [[ ${COMP_WORDS[2]} == @(remove|rm) ]]; then
+                local store="${WINEGAME_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/winegame}/wine"
+                COMPREPLY=( $(compgen -d -P "" -- "$store/$cur" 2>/dev/null | xargs -r -n1 basename) )
+            fi ;;
+        install|add|dlc)
+            COMPREPLY=( $(compgen -f -- "$cur") ) ;;
+        deps)
+            COMPREPLY=( $(compgen -W "--install" -- "$cur") ) ;;
+        help)
+            COMPREPLY=( $(compgen -W "$cmds" -- "$cur") ) ;;
+    esac
+    return 0
+}
+complete -F _winegame winegame
+EOF
+            ;;
+        zsh)
+            cat <<'EOF'
+#compdef winegame
+# Completado para zsh: guardalo como _winegame en tu $fpath.
+_winegame() {
+    local -a cmds games
+    cmds=(install dlc add run play list show set env edit remove winecfg regedit cmd wine deps doctor paths docs tui help completions)
+    if (( CURRENT == 2 )); then
+        _describe 'comando' cmds
+        return
+    fi
+    case $words[2] in
+        run|play|show|set|env|edit|remove|rm|dlc|winecfg|regedit|cmd)
+            if (( CURRENT == 3 )); then
+                games=(${(f)"$(winegame list --quiet 2>/dev/null)"})
+                _describe 'juego' games
+            elif [[ $words[2] == set ]] && (( CURRENT == 4 )); then
+                _values 'clave' exe workdir prefix wine args
+            fi ;;
+        wine)
+            if (( CURRENT == 3 )); then
+                _values 'subcomando' show ls use fetch remove
+            elif [[ $words[3] == fetch ]] && (( CURRENT == 4 )); then
+                _values 'origen' ge kron4ek
+            elif [[ $words[3] == use ]]; then
+                _files
+            fi ;;
+        install|add|dlc)
+            _files ;;
+        help)
+            _describe 'comando' cmds ;;
+        deps)
+            _values 'opción' --install ;;
+    esac
+}
+_winegame "$@"
+EOF
+            ;;
+        fish)
+            cat <<'EOF'
+# Completado para fish: guardalo en ~/.config/fish/completions/winegame.fish
+complete -c winegame -f -n "__fish_use_subcommand" -a "install dlc add run play list show set env edit remove winecfg regedit cmd wine deps doctor paths docs tui help completions"
+complete -c winegame -f -n "__fish_seen_subcommand_from run play show set env edit remove rm dlc winecfg regedit cmd" -a "(winegame list --quiet 2>/dev/null)"
+complete -c winegame -f -n "__fish_seen_subcommand_from wine" -a "show ls use fetch remove"
+complete -c winegame -f -n "__fish_seen_subcommand_from fetch" -a "ge kron4ek"
+complete -c winegame -f -n "__fish_seen_subcommand_from fetch" -l list -l use
+complete -c winegame -f -n "__fish_seen_subcommand_from deps" -l install
+complete -c winegame -f -n "__fish_seen_subcommand_from install add dlc" -F
+EOF
+            ;;
+        *) die "Shell no soportada: $shell (usá: bash, zsh o fish)" ;;
+    esac
+}
+
 cmd_help() {
+    if (($#)); then
+        case $1 in
+            install)
+                cat <<'EOF'
+Uso: winegame install <nombre> <setup.exe> [opciones]
+
+Crea un prefix nuevo y ejecuta el instalador. Al terminar busca los .exe
+nuevos dentro del prefix y registra el juego.
+
+Opciones:
+  --prefix DIR        Directorio del prefix (por defecto ~/Games/<id>)
+  --arch win32|win64  Arquitectura del prefix (por defecto win64)
+  --exe RUTA          Usa ese ejecutable como juego (no pregunta)
+  --setup-args "..."  Argumentos extra para el instalador
+  --reuse             Reutiliza el prefix/registro si ya existe
+  --no-laa            No desactiva Large Address Aware al instalar
+
+Ejemplo:
+  winegame install "Mi Juego" ~/Descargas/Setup.exe --setup-args "/VERYSILENT"
+EOF
+                ;;
+            dlc)
+                cat <<'EOF'
+Uso: winegame dlc <juego> <setup_dlc.exe> [más setups...] [--setup-args "..."]
+
+Instala uno o más DLCs dentro del prefix de un juego ya registrado, sin crear
+otro prefix ni registrar un juego nuevo. Ideal para setup_*.exe de GOG.
+EOF
+                ;;
+            add)
+                cat <<'EOF'
+Uso: winegame add <nombre> <juego.exe> [--prefix DIR] [--wine BIN] [--force]
+
+Registra un juego ya instalado, sin instalar nada. Si el .exe está dentro de
+un prefix (ruta .../drive_c/...), el prefix se deduce automáticamente.
+  --force   Sobrescribe un registro existente con el mismo id.
+EOF
+                ;;
+            run|play)
+                cat <<'EOF'
+Uso: winegame run <juego> [--dry-run] [--verbose] [--] [argumentos...]
+
+Lanza el ejecutable registrado en su prefix, con su workdir, ENV y ARGS.
+Todo lo que va después del nombre (o de --) se pasa al .exe.
+  --dry-run, -n   Muestra el comando y el entorno sin ejecutarlo
+  --verbose, -v   No silencia WINEDEBUG ni los logs de DXVK
+EOF
+                ;;
+            list|ls)
+                cat <<'EOF'
+Uso: winegame list [--quiet]
+
+Lista los juegos registrados con su estado (ok, falta exe, falta prefix).
+Con --quiet (-q) imprime solo los IDs, útil para scripts y completado.
+EOF
+                ;;
+            show|info)
+                cat <<'EOF'
+Uso: winegame show <juego>
+
+Muestra la configuración efectiva del juego y si su ejecutable/prefix existen.
+EOF
+                ;;
+            set)
+                cat <<'EOF'
+Uso: winegame set <juego> <clave> <valor>
+
+Claves: exe, workdir, prefix, wine, args.
+  args admite comillas: winegame set mi-juego args '"-windowed" "-foo bar"'
+  wine "" limpia el Wine específico del juego.
+EOF
+                ;;
+            env)
+                cat <<'EOF'
+Uso: winegame env <juego> [--unset CLAVE ...] [CLAVE=VALOR ...]
+
+Sin argumentos muestra las variables del juego. Con CLAVE=VALOR las añade o
+reemplaza, y con --unset CLAVE las quita.
+EOF
+                ;;
+            edit)
+                cat <<'EOF'
+Uso: winegame edit <juego>
+
+Abre el archivo .conf del juego en $EDITOR (o nano).
+EOF
+                ;;
+            remove|rm)
+                cat <<'EOF'
+Uso: winegame remove <juego> [--purge] [--yes]
+
+Quita el juego de la lista. Con --purge borra también el prefix completo
+(¡juego, partidas y todo su contenido!). Con --yes no pide confirmación.
+EOF
+                ;;
+            winecfg|regedit|cmd)
+                cat <<'EOF'
+Uso: winegame winecfg <juego>
+     winegame regedit <juego>
+     winegame cmd <juego> [comando...]
+
+Ejecuta herramientas de Wine dentro del prefix del juego.
+EOF
+                ;;
+            wine)
+                cat <<'EOF'
+Uso: winegame wine <show|ls|use <ruta>|fetch ...|remove <nombre>>
+
+  wine show            Muestra el Wine que se usaría ahora
+  wine ls              Lista los Wines detectados (PATH, configurado y propios)
+  wine use <ruta>      Fija el Wine por defecto
+  wine fetch ...       Descarga GE-Proton o Kron4ek (ver: winegame help fetch)
+  wine remove <nombre> Borra un Wine descargado (--yes para no confirmar)
+EOF
+                ;;
+            fetch)
+                cat <<'EOF'
+Uso: winegame wine fetch [ge|kron4ek] [version] [--list] [--use]
+
+Descarga un Wine en ~/.local/share/winegame/wine/ y verifica su checksum.
+  ge        GE-Proton (por defecto)
+  kron4ek   Kron4ek Wine-Builds
+  --list    Lista versiones disponibles
+  --use     Lo deja como Wine por defecto al terminar
+
+Ejemplos:
+  winegame wine fetch ge --use
+  winegame wine fetch kron4ek 11.23
+  winegame wine fetch ge --list
+EOF
+                ;;
+            wine-remove)
+                cat <<'EOF'
+Uso: winegame wine remove <nombre> [--yes]
+
+Borra un build descargado por winegame wine fetch. Pide confirmación salvo --yes.
+EOF
+                ;;
+            deps)
+                cat <<'EOF'
+Uso: winegame deps [--install]
+
+Comprueba las librerías de 32 bits que necesita el Wine configurado (loader,
+X11, ALSA, PulseAudio, Wayland, Vulkan/GL, etc.). Con --install las instala
+con apt (pide sudo).
+EOF
+                ;;
+            doctor)
+                cat <<'EOF'
+Uso: winegame doctor
+
+Revisa Wine, librerías de 32 bits, herramientas, entorno gráfico y el estado
+de cada juego registrado. Devuelve código 1 si encuentra errores.
+EOF
+                ;;
+            paths|where)
+                cat <<'EOF'
+Uso: winegame paths
+
+Muestra las rutas de configuración, juegos, prefixes, Wines descargados y el
+Wine efectivo.
+EOF
+                ;;
+            docs|doc|manual)
+                cat <<'EOF'
+Uso: winegame docs
+
+Muestra la documentación completa (README.md) con $PAGER.
+EOF
+                ;;
+            tui)
+                cat <<'EOF'
+Uso: winegame tui
+
+Abre la interfaz de terminal (winegame-tui). También se abre ejecutando
+`winegame` sin argumentos en una terminal interactiva.
+EOF
+                ;;
+            completions|completion)
+                cat <<'EOF'
+Uso: winegame completions <bash|zsh|fish>
+
+Imprime el script de autocompletado. Ejemplos:
+  eval "$(winegame completions bash)"    # en ~/.bashrc
+  winegame completions fish > ~/.config/fish/completions/winegame.fish
+EOF
+                ;;
+            help)
+                echo "Uso: winegame help [comando]"; ;;
+            *)
+                die "No hay ayuda para '$1'. Probá: winegame help" ;;
+        esac
+        return 0
+    fi
+
     cat <<EOF
-winegame $VERSION - instalador/lanzador de juegos de Windows con Wine
+winegame - instalador y lanzador de juegos de Windows con Wine
 
 Uso: winegame [comando] [argumentos]
      (sin comando abre la interfaz de terminal: winegame tui)
 
-Comandos:
-  install <nombre> <setup.exe> [--prefix DIR] [--arch win32|win64]
-                               [--exe RUTA] [--no-laa] [--reuse]
-                               [--setup-args "ARG1 ARG2 ..."]
-      Crea un prefix nuevo y ejecuta el instalador. Al terminar detecta
-      los .exe nuevos y registra el juego. Con --setup-args podés pasarle
-      opciones al instalador (ej: "/VERYSILENT /SUPPRESSMSGBOXES").
-  add <nombre> <juego.exe> [--prefix DIR] [--wine BIN]
-      Registra un juego ya instalado (sin instalar nada).
-  dlc <juego> <setup_dlc.exe> [más setups...] [--setup-args "..."]
-      Instala uno o más DLCs dentro del prefix de un juego ya registrado,
-      sin crear otro prefix ni registrar un juego nuevo. Ideal para los
-      setup_*.exe de DLCs de GOG.
-  run <nombre> [--] [args...]
-      Lanza el juego. Los args van al .exe.
-  list
-      Lista los juegos registrados.
-  show <nombre>
-      Muestra la configuración del juego.
-  set <nombre> <exe|workdir|wine|args> <valor>
-      Cambia un dato del juego.
-  env <nombre> [--unset CLAVE ...] [CLAVE=VALOR ...]
-      Añade/quita variables de entorno (sin argumentos, las muestra).
-  edit <nombre>
-      Abre el .conf del juego en \$EDITOR.
-  remove <nombre> [--purge]
-      Quita el juego. --purge borra también el prefix (¡y todos sus datos!).
-  winecfg <nombre> | regedit <nombre> | cmd <nombre> [comando...]
-      Herramientas de Wine dentro del prefix del juego.
-  wine [show|ls|use <ruta>]
-      Muestra/lista/elige el binario de Wine por defecto.
-  wine fetch [ge|kron4ek] [version] [--list] [--use]
-      Descarga un Wine de GloriousEggroll (GE-Proton, por defecto) o de
-      Kron4ek en ~/.local/share/winegame/wine. --list muestra versiones.
-  wine remove <nombre>
-      Borra un Wine descargado por este programa.
-  deps [--install]
-      Comprueba las librerías de 32 bits que necesita Wine (loader, X11,
-      ALSA, Wayland...). Con --install las instala con apt (pide sudo).
-  paths
-      Dónde guarda todo.
-  docs
-      Muestra esta documentación (\$PAGER).
-  tui
-      Abre la interfaz de terminal (winegame-tui).
+Uso diario:
+  list [--quiet]                 Lista juegos y su estado
+  run <juego> [--dry-run] ...    Lanza un juego (--verbose, --dry-run)
+  install <nombre> <setup.exe>   Instala y registra un juego nuevo
+  add <nombre> <juego.exe>       Registra un juego ya instalado
+  dlc <juego> <setup.exe>        Instala DLCs en el prefix de un juego
+  show <juego>                   Muestra la configuración del juego
+  remove <juego> [--purge]       Quita un juego (--yes no pide confirmación)
+
+Configuración del juego:
+  set <juego> <clave> <valor>    Cambia exe, workdir, prefix, wine o args
+  env <juego> [CLAVE=VALOR...]   Añade/reemplaza/quita variables de entorno
+  edit <juego>                   Abre el .conf en \$EDITOR
+  winecfg|regedit|cmd <juego>    Herramientas de Wine dentro del prefix
+
+Wine y diagnóstico:
+  wine show|ls|use <ruta>        Consulta o elige el Wine por defecto
+  wine fetch [ge|kron4ek] ...    Descarga un Wine (--list, --use)
+  wine remove <nombre> [--yes]   Borra un Wine descargado
+  deps [--install]               Revisa/instala librerías de 32 bits
+  doctor                         Diagnóstico completo de winegame y tus juegos
+
+Otros:
+  paths                          Muestra dónde guarda todo
+  docs                           Muestra la documentación (README.md)
+  tui                            Abre la interfaz de terminal
+  completions bash|zsh|fish      Imprime autocompletado para tu shell
+  help [comando]                 Muestra esta ayuda o la de un comando
 
 Ajustes por entorno:
   WINEGAME_HOME          carpeta de config (def: ~/.local/share/winegame)
@@ -1202,46 +2000,55 @@ Ajustes por entorno:
   WINEGAME_WINE          wine a usar, pisa al configurado
   WINEGAME_VERBOSE=1     no silenciar WINEDEBUG/DXVK al instalar o ejecutar
   WINEGAME_DXVK=0        no copiar/usar el DXVK incluido en el build de Wine
+  NO_COLOR=1             sin colores en la salida
 
-Ejemplo típico con un repack dentro de un ISO:
-  sudo mount -o loop,ro juego.iso /mnt/iso
-  winegame install "Mi Juego" /mnt/iso/Setup.exe
+Ejemplo típico:
+  winegame wine fetch ge --use
+  winegame install "Mi Juego" ~/Descargas/Setup.exe
   winegame run mi-juego
 EOF
 }
 
 # -------------------------------- main --------------------------------------
 
-if [[ $# -eq 0 ]]; then
-    if [[ -t 0 && -t 1 ]]; then
-        cmd=tui
+main() {
+    local cmd
+    if [[ $# -eq 0 ]]; then
+        if [[ -t 0 && -t 1 ]]; then
+            cmd=tui
+        else
+            cmd=help
+        fi
     else
-        cmd=help
+        cmd=$1
+        shift
     fi
-else
-    cmd=$1
-    shift
-fi
 
-case $cmd in
-    install) cmd_install "$@" ;;
-    dlc)     cmd_dlc "$@" ;;
-    add)     cmd_add "$@" ;;
-    run|play) cmd_run "$@" ;;
-    list|ls) cmd_list ;;
-    show|info) cmd_show "$@" ;;
-    set)     cmd_set "$@" ;;
-    env)     cmd_env "$@" ;;
-    edit)    cmd_edit "$@" ;;
-    remove|rm) cmd_remove "$@" ;;
-    winecfg|regedit) cmd_tool "$cmd" "$@" ;;
-    cmd)     cmd_tool cmd "$@" ;;
-    wine)    cmd_wine "$@" ;;
-    deps|doctor) cmd_deps "$@" ;;
-    paths|where) cmd_paths ;;
-    docs|doc|manual) cmd_docs ;;
-    tui)     cmd_tui "$@" ;;
-    help|-h|--help) cmd_help ;;
-    version|--version) echo "winegame $VERSION" ;;
-    *) die "Comando desconocido: $cmd (probá: winegame help)" ;;
-esac
+    case $cmd in
+        install) cmd_install "$@" ;;
+        dlc)     cmd_dlc "$@" ;;
+        add)     cmd_add "$@" ;;
+        run|play) cmd_run "$@" ;;
+        list|ls) cmd_list "$@" ;;
+        show|info) cmd_show "$@" ;;
+        set)     cmd_set "$@" ;;
+        env)     cmd_env "$@" ;;
+        edit)    cmd_edit "$@" ;;
+        remove|rm) cmd_remove "$@" ;;
+        winecfg|regedit) cmd_tool "$cmd" "$@" ;;
+        cmd)     cmd_tool cmd "$@" ;;
+        wine)    cmd_wine "$@" ;;
+        deps)    cmd_deps "$@" ;;
+        doctor)  cmd_doctor "$@" ;;
+        paths|where) cmd_paths "$@" ;;
+        docs|doc|manual) cmd_docs "$@" ;;
+        tui)     cmd_tui "$@" ;;
+        completions|completion) cmd_completions "$@" ;;
+        help|-h|--help) cmd_help "$@" ;;
+        *) die "Comando desconocido: $cmd (probá: winegame help)" ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
